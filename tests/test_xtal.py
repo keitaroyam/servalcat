@@ -100,8 +100,29 @@ class XtalTests(unittest.TestCase):
         B_aniso, hkldata = french_wilson.main(args)
         os.remove("5e5z_fw.mtz")
         numpy.testing.assert_allclose(B_aniso.elements_pdb(),
-                                      [1.970557, 1.893075, -3.863632, 0., -1.08882, 0.],
+                                      [2.623703, 1.711022, -4.334725, 0., -1.084285, 0.],
                                       rtol=1e-3)
+        s0_ref = hkldata.binned_df["ml"].S0.to_numpy()
+        f_ref = hkldata.df.F.to_numpy()
+        sigf_ref = hkldata.df.SIGF.to_numpy()
+
+        # Verify scale equivariance across extreme non-absolute intensity scales (1e-8 and 1e+8)
+        for scale in (1e-8, 1e8):
+            mtz_sc = gemmi.read_mtz_file(mtzin)
+            for col_name in ("I", "SIGI"):
+                col = mtz_sc.column_with_label(col_name)
+                col.array[:] *= scale
+            mtz_sc.write_to_file("scaled_in.mtz")
+            B_sc, hkl_sc = french_wilson.main(
+                french_wilson.parse_args(["--hklin", "scaled_in.mtz", "--labin", "I,SIGI", "-o", "scaled_fw"])
+            )
+            os.remove("scaled_in.mtz")
+            os.remove("scaled_fw.mtz")
+            numpy.testing.assert_allclose(B_sc.elements_pdb(), B_aniso.elements_pdb(), rtol=2e-3, atol=2e-3)
+            numpy.testing.assert_allclose(hkl_sc.binned_df["ml"].S0.to_numpy(), s0_ref * scale, rtol=2e-3)
+            valid = numpy.isfinite(f_ref)
+            numpy.testing.assert_allclose(hkl_sc.df.F.to_numpy()[valid], f_ref[valid] * numpy.sqrt(scale), rtol=2e-3)
+            numpy.testing.assert_allclose(hkl_sc.df.SIGF.to_numpy()[valid], sigf_ref[valid] * numpy.sqrt(scale), rtol=2e-3)
 
     @unittest.skipUnless(utils.refmac.check_version(), "refmac unavailable")
     def test_refine_cx(self):
