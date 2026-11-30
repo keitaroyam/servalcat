@@ -317,15 +317,23 @@ class LsqScale:
     def set_data(self, hkldata, fc_list, use_int=False, sigma_cutoff=None, twin_data=None):
         assert 0 < len(fc_list) < 3
         self.use_int = use_int
-        if sigma_cutoff is not None:
+        self.hkldata = hkldata
+        sig_col = "SIGI" if use_int else "SIGFP"
+        self.sigobs = hkldata.df[sig_col].to_numpy(copy=True) if sig_col in hkldata.df else None
+        self.use_unbiased_int = bool(use_int and self.sigobs is not None)
+        if sigma_cutoff is not None and (not self.use_unbiased_int or sigma_cutoff > 0):
             if use_int:
-                self.sel = hkldata.df.I / hkldata.df.SIGI > sigma_cutoff
+                self.sel = (hkldata.df.I / hkldata.df.SIGI > sigma_cutoff).to_numpy()
                 self.labcut = "(I/SIGI>{})".format(sigma_cutoff)
             else:
-                self.sel = hkldata.df.FP / hkldata.df.SIGFP > sigma_cutoff
+                self.sel = (hkldata.df.FP / hkldata.df.SIGFP > sigma_cutoff).to_numpy()
                 self.labcut = "(F/SIGF>{})".format(sigma_cutoff)
+        elif self.use_unbiased_int:
+            # Include all finite reflections (including I <= 0) to avoid positive noise truncation bias
+            self.sel = numpy.isfinite(hkldata.df.I.to_numpy()) & numpy.isfinite(self.sigobs) & (self.sigobs > 0)
+            self.labcut = ""
         else:
-            self.sel = numpy.ones(len(hkldata.df), dtype=bool)
+            self.sel = numpy.isfinite(hkldata.df["I" if use_int else "FP"].to_numpy())
             self.labcut = ""
         self.obs = hkldata.df["I" if use_int else "FP"].to_numpy(copy=True)
         self.obs[~self.sel] = numpy.nan
@@ -334,7 +342,12 @@ class LsqScale:
         self.s2 = 1. / hkldata.d_spacings().to_numpy()**2
         self.adpdirs = utils.model.adp_constraints(hkldata.sg.operations(), hkldata.cell, tr0=True)
         self.twin_data = twin_data
-        if use_int:
+        self._int_denom = None
+        self._int_c_scale = 1.0
+        self._int_f_rms = 1.0
+        self._int_l2_stage = False
+        self._amp_scale = 1.0
+        if use_int and not self.use_unbiased_int:
             self.sqrt_obs = numpy.sqrt(self.obs)
         
     def get_solvent_scale(self, k_sol, b_sol, s2=None):
@@ -377,14 +390,37 @@ class LsqScale:
         kani = numpy.exp(numpy.clip(numpy.dot(-B, self.s2mat), -50., 50.))
         return self.k_trans(x[0]) * kani * fc
 
+    def _update_irls_scales(self, x, l2_stage=False, c_mod=0.35):
+        y = self.scaled_fc(x)
+        if self.use_unbiased_int:
+            y2_sel = y[self.sel]**2
+            self._int_denom = numpy.sqrt(2.0 * y2_sel + 2.0 * self.sigobs[self.sel])
+            self._int_f_rms = max(float(numpy.sqrt(numpy.mean(y2_sel))), 1e-12)
+            self._int_c_scale = c_mod * self._int_f_rms
+            self._int_l2_stage = l2_stage
+        else:
+            # 1.0 unit of model structure factor in obs units (since y = k * kani * fc)
+            self._amp_scale = max(float(self.k_trans(x[0])), 1e-12)
+
     def target(self, x):
         y = self.scaled_fc(x)
-        diff = (self.sqrt_obs - y) if self.use_int else (self.obs - y)
+        if self.use_unbiased_int:
+            if self._int_denom is None:
+                self._update_irls_scales(x)
+            d = (self.obs[self.sel] - y[self.sel]**2) / self._int_denom
+            if self.func_type == "sq" or self._int_l2_stage:
+                return 0.5 * numpy.sum((d / self._int_f_rms)**2)
+            elif self.func_type == "log_cosh":
+                return numpy.sum(gemmi.log_cosh(d / self._int_c_scale))
+            else:
+                raise RuntimeError("bad func_type")
 
+        diff = (self.sqrt_obs - y) if self.use_int else (self.obs - y)
         if self.func_type == "sq":
             return numpy.nansum(diff**2)
         elif self.func_type == "log_cosh":
-            return numpy.nansum(gemmi.log_cosh(diff))
+            s = self._amp_scale
+            return (s**2) * numpy.nansum(gemmi.log_cosh(diff / s))
         else:
             raise RuntimeError("bad func_type")
         
@@ -397,8 +433,20 @@ class LsqScale:
         kani = numpy.exp(numpy.clip(numpy.dot(-B, self.s2mat), -50., 50.))
         k = self.k_trans(x[0])
         y = k * kani * fc_abs
-        diff = (self.sqrt_obs - y) if self.use_int else (self.obs - y)
-        dfdy = -2.0 * diff if self.func_type == "sq" else -numpy.tanh(diff)
+        if self.use_unbiased_int:
+            if self._int_denom is None:
+                self._update_irls_scales(x)
+            dfdy = numpy.full_like(y, numpy.nan)
+            d = (self.obs[self.sel] - y[self.sel]**2) / self._int_denom
+            if self.func_type == "sq" or self._int_l2_stage:
+                dfdy2_sel = -d / (self._int_denom * self._int_f_rms**2)
+            else:
+                dfdy2_sel = -numpy.tanh(d / self._int_c_scale) / (self._int_denom * self._int_c_scale)
+            dfdy[self.sel] = 2.0 * y[self.sel] * dfdy2_sel
+        else:
+            diff = (self.sqrt_obs - y) if self.use_int else (self.obs - y)
+            s = self._amp_scale
+            dfdy = -2.0 * diff if self.func_type == "sq" else (-s * numpy.tanh(diff / s))
 
         g[0] = numpy.nansum(kani * fc_abs * dfdy * self.k_trans_der(x[0]))
         g[1] = numpy.nansum(-(self.s2 / 4.0) * y * dfdy)
@@ -421,19 +469,7 @@ class LsqScale:
         kani = numpy.exp(numpy.clip(numpy.dot(-B, self.s2mat), -50., 50.))
         k = self.k_trans(x[0])
         y = k * kani * fc_abs
-        diff = (self.sqrt_obs - y) if self.use_int else (self.obs - y)
-            
-        if self.func_type == "sq":
-            dfdy = -2 * diff
-            dfdy2 = numpy.full_like(diff, 2.0)
-        elif self.func_type == "log_cosh":
-            tanh_diff = numpy.tanh(diff)
-            dfdy = -tanh_diff
-            w = numpy.divide(tanh_diff, diff, out=numpy.ones_like(diff), where=diff!=0)
-            dfdy2 = numpy.maximum(w, 1e-4)
-        else:
-            raise RuntimeError("bad func_type")
-        
+
         g[:,0] = kani * fc_abs * self.k_trans_der(x[0])
         g[:,1] = -(self.s2 / 4.0) * y
         if nadp > 0:
@@ -443,8 +479,40 @@ class LsqScale:
             g[:,-2] = k * kani * der_ksol
             g[:,-1] = k * kani * der_bsol
 
-        # no numpy.nandot..
-        g, dfdy, dfdy2 = g[self.sel, :], dfdy[self.sel], dfdy2[self.sel]
+        if self.use_unbiased_int:
+            if self._int_denom is None:
+                self._update_irls_scales(x)
+            y_sel = y[self.sel]
+            g_sel = g[self.sel, :] * (2.0 * y_sel[:, None])
+            d = (self.obs[self.sel] - y_sel**2) / self._int_denom
+            if self.func_type == "sq" or self._int_l2_stage:
+                dfdy = -d / (self._int_denom * self._int_f_rms**2)
+                dfdy2 = numpy.full_like(d, 1.0) / (self._int_denom**2 * self._int_f_rms**2)
+            elif self.func_type == "log_cosh":
+                u = d / self._int_c_scale
+                tanh_u = numpy.tanh(u)
+                dfdy = -tanh_u / (self._int_denom * self._int_c_scale)
+                w = numpy.divide(tanh_u, u, out=numpy.ones_like(u), where=numpy.abs(u) > 1e-8)
+                dfdy2 = numpy.maximum(w, 1e-4) / ((self._int_denom * self._int_c_scale)**2)
+            else:
+                raise RuntimeError("bad func_type")
+            g = g_sel
+        else:
+            diff = (self.sqrt_obs - y) if self.use_int else (self.obs - y)
+            if self.func_type == "sq":
+                dfdy = -2 * diff
+                dfdy2 = numpy.full_like(diff, 2.0)
+            elif self.func_type == "log_cosh":
+                s = self._amp_scale
+                u = diff / s
+                tanh_u = numpy.tanh(u)
+                dfdy = -s * tanh_u
+                w = numpy.divide(tanh_u, u, out=numpy.ones_like(u), where=u != 0)
+                dfdy2 = numpy.maximum(w, 1e-4)
+            else:
+                raise RuntimeError("bad func_type")
+            g, dfdy, dfdy2 = g[self.sel, :], dfdy[self.sel], dfdy2[self.sel]
+
         H = numpy.dot(g.T, g * dfdy2[:,None])
         # preconditioning
         h_diag = numpy.diag(H)
@@ -488,8 +556,38 @@ class LsqScale:
 
     def initial_kb(self):
         fc_abs = self.fc_and_mask_grad([self.k_sol, self.b_sol])[0]
+        if self.use_unbiased_int and self.hkldata is not None and "ml" in self.hkldata._bin_and_indices:
+            fc2 = fc_abs**2
+            bin_s2, bin_log_r, bin_w = [], [], []
+            for _, idx in self.hkldata.binned("ml"):
+                vv = idx[self.sel[idx]]
+                if len(vv) < 5:
+                    continue
+                m_io = numpy.mean(self.obs[vv])
+                m_ic = numpy.mean(fc2[vv])
+                m_sig = numpy.sqrt(numpy.sum(self.sigobs[vv]**2)) / len(vv)
+                if m_io > 2.0 * m_sig and m_ic > 0:
+                    bin_s2.append(numpy.mean(self.s2[vv]))
+                    bin_log_r.append(numpy.log(m_io / m_ic))
+                    bin_w.append(float(len(vv)))
+            if len(bin_s2) >= 2:
+                bs2 = numpy.array(bin_s2)
+                blr = numpy.array(bin_log_r)
+                bw = numpy.array(bin_w)
+                W = numpy.sum(bw)
+                mx = numpy.sum(bw * bs2) / W
+                my = numpy.sum(bw * blr) / W
+                slope = numpy.sum(bw * (bs2 - mx) * (blr - my)) / max(numpy.sum(bw * (bs2 - mx)**2), 1e-12)
+                intercept = my - slope * mx
+                k = numpy.exp(0.5 * intercept)
+                b = -2.0 * slope
+                logger.writeln(" initial k,b = {:.2e} {:.2e}".format(k, b))
+                sel_pos = self.sel & (self.obs > 0)
+                if numpy.any(sel_pos):
+                    logger.writeln("           R{} = {:.4f}".format(self.labcut, utils.hkl.r_factor(self.obs[sel_pos], fc2[sel_pos] * (k**2) * numpy.exp(-2*b*self.s2[sel_pos]/4))))
+                return k, b
         sel = self.obs > 0 # exclude nan as well
-        f1p, f2p, s2p = self.obs[sel], fc_abs[sel], self.s2[sel]
+        f1p, f2p, s2p = self.obs[sel], fc_abs[sel].copy(), self.s2[sel]
         if self.use_int: f2p *= f2p
         tmp = numpy.log(f2p) - numpy.log(f1p)
         # g = [dT/dk, dT/db]
@@ -503,7 +601,7 @@ class LsqScale:
         k = numpy.exp(x[0])
         b = x[1]
         logger.writeln(" initial k,b = {:.2e} {:.2e}".format(k, b))
-        logger.writeln("           R{} = {:.4f}".format(self.labcut, utils.hkl.r_factor(f1p, f2p * k * numpy.exp(-b*self.s2[sel]/4))))
+        logger.writeln("           R{} = {:.4f}".format(self.labcut, utils.hkl.r_factor(f1p, f2p * (k**2 if self.use_int else k) * numpy.exp(-(2 if self.use_int else 1)*b*self.s2[sel]/4))))
         return k, b
     
     def scale(self, b_min):
@@ -546,32 +644,36 @@ class LsqScale:
         t0 = time.time()
         if 1:
             x = numpy.array(x0)
-            for i in range(40):
-                x_ini = x.copy()
-                f0 = f1 = self.target(x)
-                dx = self.calc_shift(x)
-                if numpy.max(numpy.abs(dx)) < 1e-6:
-                    break
-                for s in (1, 0.5, 0.25):
-                    if 0:
-                        with open("debug.dat", "w") as ofs:
-                            for s in numpy.linspace(-2, 2, 100):
-                                f1 = self.target(x+dx * s)
-                                #print(dx, f0, f1, f0 - f1)
-                                ofs.write("{:4e} {:4e}\n".format(s, f1))
-                    shift = dx * s
-                    x = x_ini + shift
-                    if self.k_trans(x[0]) < 0: x[0] = x0[0]
-                    if x[1] < self.b_min:
-                        x[1] = self.b_min
-                    if use_sol:
-                        if x[-1] < self.B_sol_lim[0]: x[-1] = self.B_sol_lim[0]
-                        elif x[-1] > self.B_sol_lim[1]: x[-1] = self.B_sol_lim[1]
-                        if x[-2] < self.k_sol_lim[0]: x[-2] = self.k_sol_lim[0]
-                    f1 = self.target(x)
-                    if f1 < f0: break
-                #logger.writeln("cycle {} {} {} {} {} {}".format(i, f0, f1, s, shift, (f0 - f1) / f0))
-                if 0 < (f0 - f1) / f0 < 1e-6:
+            n_outer = (6 if self.func_type == "log_cosh" else 4) if self.use_unbiased_int else (3 if self.func_type == "log_cosh" else 1)
+            n_inner = 25 if self.use_unbiased_int else 40
+            for outer in range(n_outer):
+                x_outer_start = x.copy()
+                self._update_irls_scales(x, l2_stage=(self.use_unbiased_int and self.func_type == "log_cosh" and outer == 0))
+                for i in range(n_inner):
+                    x_ini = x.copy()
+                    f0 = f1 = self.target(x)
+                    dx = self.calc_shift(x)
+                    if numpy.max(numpy.abs(dx)) < 1e-6:
+                        break
+                    for s in (1, 0.5, 0.25, 0.125):
+                        shift = dx * s
+                        x = x_ini + shift
+                        if self.k_trans(x[0]) <= 0: x[0] = max(x_ini[0] * 0.5, 1e-8)
+                        if x[1] < self.b_min:
+                            x[1] = self.b_min
+                        if use_sol:
+                            if x[-1] < self.B_sol_lim[0]: x[-1] = self.B_sol_lim[0]
+                            elif x[-1] > self.B_sol_lim[1]: x[-1] = self.B_sol_lim[1]
+                            if x[-2] < self.k_sol_lim[0]: x[-2] = self.k_sol_lim[0]
+                            elif x[-2] > self.k_sol_lim[1]: x[-2] = self.k_sol_lim[1]
+                        f1 = self.target(x)
+                        if f1 < f0: break
+                    else:
+                        x = x_ini
+                        break
+                    if 0 <= (f0 - f1) / max(abs(f0), 1.0) < 1e-7:
+                        break
+                if outer >= 1 and numpy.max(numpy.abs(x - x_outer_start)) < 1e-5:
                     break
             res_x = x
             self.stats["fun"] = f1
