@@ -69,7 +69,39 @@ class LL_SPA:
         pass
 
     def overall_scale(self, min_b=0.5):
-        k, b = self.hkldata.scale_k_and_b(lab_ref=self.lab_obs, lab_scaled="FC")
+        if "ml" in self.hkldata.binned_df and "FSCfull" in self.hkldata.binned_df["ml"]:
+            logger.writeln("Determining k, B scales between signal({}) and FC".format(self.lab_obs))
+            s2_all = 1. / self.hkldata.d_spacings().to_numpy()**2
+            fo_all = self.hkldata.df[self.lab_obs].to_numpy()
+            fc_all = self.hkldata.df["FC"].to_numpy()
+            s2_b, a_obs, a_calc, n_b, f_b = [], [], [], [], []
+            for i_bin, idxes in self.hkldata.binned("ml"):
+                fsc_full = self.hkldata.binned_df["ml"].FSCfull[i_bin]
+                fsc_half = fsc_full / (2. - fsc_full)
+                f = fsc_full if self.lab_obs == "FP" else fsc_half
+                if f <= 0:
+                    logger.writeln(" overall_scale: ignoring bins beyond {:.2f} A where FSC <= 0".format(
+                        self.hkldata.binned_df["ml"].d_max[i_bin]))
+                    break
+                p_fo = numpy.nanmean(numpy.abs(fo_all[idxes])**2)
+                p_fc = numpy.nanmean(numpy.abs(fc_all[idxes])**2)
+                if p_fo > 0 and p_fc > 0:
+                    s2_b.append(numpy.mean(s2_all[idxes]))
+                    a_obs.append(numpy.sqrt(f * p_fo))
+                    a_calc.append(numpy.sqrt(p_fc))
+                    n_b.append(len(idxes))
+                    f_b.append(fsc_half**2 / (1. + fsc_half**2))
+            s2_b, a_obs, a_calc, n_b, f_b = map(numpy.asarray, (s2_b, a_obs, a_calc, n_b, f_b))
+            w = n_b * f_b
+            tmp = numpy.log(a_calc) - numpy.log(a_obs)
+            g = numpy.array([2. * numpy.sum(w * tmp), -0.5 * numpy.sum(w * tmp * s2_b)])
+            H = numpy.array([[2. * numpy.sum(w), -0.5 * numpy.sum(w * s2_b)],
+                             [-0.5 * numpy.sum(w * s2_b), numpy.sum(w * s2_b**2) / 8.]])
+            x1 = -numpy.linalg.solve(H, g)
+            k, b = float(numpy.exp(x1[0])), float(x1[1])
+            logger.writeln(" Weighted log-power estimate: k= {:.2e} B= {:.2e}".format(k, b))
+        else:
+            k, b = self.hkldata.scale_k_and_b(lab_ref=self.lab_obs, lab_scaled="FC")
         min_b_iso = self.st[0].calculate_b_aniso_range()[0] # actually min of aniso too
         tmp = min_b_iso + b
         if tmp < min_b: # perhaps better only adjust b_iso that went too small, but we need to recalculate Fc
