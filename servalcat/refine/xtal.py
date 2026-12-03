@@ -317,10 +317,18 @@ class LL_Xtal:
             dll_dab *= d2 * gemmi.mott_bethe_const()
             d2ll_dab2 *= gemmi.mott_bethe_const()**2
 
-        if not self.twin_data:
-            w = self.hkldata.df.llweight * self.hkldata.df.robustweight
-            dll_dab *= w
-            d2ll_dab2 *= w
+        ncen = len(self.hkldata.sg.operations().cen_ops)
+        if self.twin_data:
+            c_arr = numpy.asarray(self.twin_data.centric, dtype=numpy.int32) + 1
+            eps_arr = numpy.asarray(self.twin_data.epsilon, dtype=numpy.float64)
+            dll_dab *= ncen * c_arr * eps_arr
+            d2ll_dab2 *= ncen * eps_arr
+        else:
+            w = (self.hkldata.df.llweight * self.hkldata.df.robustweight).to_numpy() * ncen
+            c_arr = self.hkldata.df.centric.to_numpy() + 1
+            eps_arr = self.hkldata.df.epsilon.to_numpy()
+            dll_dab *= w * c_arr * eps_arr
+            d2ll_dab2 *= w * eps_arr
             
         # we need V**2/n for gradient.
         if self.twin_data:

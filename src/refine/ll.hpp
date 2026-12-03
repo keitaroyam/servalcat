@@ -548,8 +548,7 @@ struct LL{
     table_bs.reserve(b_dim);
 
     // assumes data cover asu
-    //const double fac = sg->operations().sym_ops.size() * (sg->is_centrosymmetric() ? 1 : 2);
-    const double fac = sg->operations().order() * (sg->is_centrosymmetric() ? 1 : 2);
+    const double fac = sg->operations().order() * 2;
     // only for D = 0 (same atoms) for now
     for (int ib = 0; ib < b_dim; ++ib) {
       const double b = b_min + b_step * ib;

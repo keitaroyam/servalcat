@@ -717,20 +717,22 @@ def calc_abs_DFc(Ds, Fcs):
 def mlf(df, fc_labs, Ds, S, k_ani, idxes):
     Fcs = numpy.vstack([df[lab].to_numpy()[idxes] for lab in fc_labs]).T
     DFc = (Ds * Fcs).sum(axis=1)
+    llw = (df.llweight * df.robustweight).to_numpy()[idxes]
     ll = numpy.nansum(ext.ll_amp(df.FP.to_numpy()[idxes], df.SIGFP.to_numpy()[idxes],
                                  k_ani[idxes], S * df.epsilon.to_numpy()[idxes],
                                  numpy.abs(DFc), df.centric.to_numpy()[idxes]+1,
-                                 df.llweight.to_numpy()[idxes]))
+                                 llw))
     return numpy.nansum(ll)
 # mlf()
 
 #@profile
 def deriv_mlf_wrt_D_S(df, fc_labs, Ds, S, k_ani, idxes):
     Fcs = [df[lab].to_numpy()[idxes] for lab in fc_labs]
+    llw = (df.llweight * df.robustweight).to_numpy()[idxes]
     r = ext.ll_amp_der1_DS(df.FP.to_numpy()[idxes], df.SIGFP.to_numpy()[idxes], k_ani[idxes], S,
                            numpy.vstack(Fcs).T, Ds,
                            df.centric.to_numpy()[idxes]+1, df.epsilon.to_numpy()[idxes],
-                           df.llweight.to_numpy()[idxes])
+                           llw)
     g = numpy.zeros(len(fc_labs)+1)
     g[:len(fc_labs)] = numpy.nansum(r[:,:len(fc_labs)], axis=0) # D
     g[-1] = numpy.nansum(r[:,-1]) # S
@@ -740,10 +742,11 @@ def deriv_mlf_wrt_D_S(df, fc_labs, Ds, S, k_ani, idxes):
 #@profile
 def mlf_shift_S(df, fc_labs, Ds, S, k_ani, idxes):
     Fcs = [df[lab].to_numpy()[idxes] for lab in fc_labs]
+    llw = (df.llweight * df.robustweight).to_numpy()[idxes]
     r = ext.ll_amp_der1_DS(df.FP.to_numpy()[idxes], df.SIGFP.to_numpy()[idxes], k_ani[idxes], S,
                            numpy.vstack(Fcs).T, Ds,
                            df.centric.to_numpy()[idxes]+1, df.epsilon.to_numpy()[idxes],
-                           df.llweight.to_numpy()[idxes])
+                           llw)
     g = numpy.nansum(r[:,-1])
     H = numpy.nansum(r[:,-1]**2) # approximating expectation value of second derivative
     return -g / H
@@ -752,19 +755,21 @@ def mlf_shift_S(df, fc_labs, Ds, S, k_ani, idxes):
 def mli(df, fc_labs, Ds, S, k_ani, idxes):
     Fcs = numpy.vstack([df[lab].to_numpy()[idxes] for lab in fc_labs]).T
     DFc = (Ds * Fcs).sum(axis=1)
+    llw = (df.llweight * df.robustweight).to_numpy()[idxes]
     ll = integr.ll_int(df.I.to_numpy()[idxes], df.SIGI.to_numpy()[idxes],
                        k_ani[idxes], S * df.epsilon.to_numpy()[idxes],
                        numpy.abs(DFc), df.centric.to_numpy()[idxes]+1,
-                       df.llweight.to_numpy()[idxes])
+                       llw)
     return numpy.nansum(ll)
 # mli()
 
 def deriv_mli_wrt_D_S(df, fc_labs, Ds, S, k_ani, idxes):
     Fcs = numpy.vstack([df[lab].to_numpy()[idxes] for lab in fc_labs]).T
+    llw = (df.llweight * df.robustweight).to_numpy()[idxes]
     r = integr.ll_int_der1_DS(df.I.to_numpy()[idxes], df.SIGI.to_numpy()[idxes], k_ani[idxes], S,
                               Fcs, Ds,
                               df.centric.to_numpy()[idxes]+1, df.epsilon.to_numpy()[idxes],
-                              df.llweight.to_numpy()[idxes])
+                              llw)
     g = numpy.zeros(len(fc_labs)+1)
     g[:len(fc_labs)] = numpy.nansum(r[:,:len(fc_labs)], axis=0) # D
     g[-1] = numpy.nansum(r[:,-1]) # S
@@ -773,10 +778,11 @@ def deriv_mli_wrt_D_S(df, fc_labs, Ds, S, k_ani, idxes):
 
 def mli_shift_D(df, fc_labs, Ds, S, k_ani, idxes):
     Fcs = numpy.vstack([df[lab].to_numpy()[idxes] for lab in fc_labs]).T
+    llw = (df.llweight * df.robustweight).to_numpy()[idxes]
     r = integr.ll_int_der1_DS(df.I.to_numpy()[idxes], df.SIGI.to_numpy()[idxes], k_ani[idxes], S,
                               Fcs, Ds,
                               df.centric.to_numpy()[idxes]+1, df.epsilon.to_numpy()[idxes],
-                              df.llweight.to_numpy()[idxes])[:,:len(fc_labs)]
+                              llw)[:,:len(fc_labs)]
     g = numpy.nansum(r, axis=0)# * trans.D_deriv(x[:len(fc_labs)]) # D
     #tmp = numpy.hstack([r[:,:len(fc_labs)] #* trans.D_deriv(x[:len(fc_labs)]),
     #                    r[:,-1,None] * trans.S_deriv(x[-1])])
@@ -786,10 +792,11 @@ def mli_shift_D(df, fc_labs, Ds, S, k_ani, idxes):
 
 def mli_shift_S(df, fc_labs, Ds, S, k_ani, idxes):
     Fcs = numpy.vstack([df[lab].to_numpy()[idxes] for lab in fc_labs]).T
+    llw = (df.llweight * df.robustweight).to_numpy()[idxes]
     r = integr.ll_int_der1_DS(df.I.to_numpy()[idxes], df.SIGI.to_numpy()[idxes], k_ani[idxes], S,
                               Fcs, Ds,
                               df.centric.to_numpy()[idxes]+1, df.epsilon.to_numpy()[idxes],
-                              df.llweight.to_numpy()[idxes])
+                              llw)
     g = numpy.nansum(r[:,-1])
     H = numpy.nansum(r[:,-1]**2) # approximating expectation value of second derivative
     return -g / H
@@ -1305,11 +1312,12 @@ def refine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
             S2mat = hkldata.ssq_mat() # ssqmat
             g = numpy.zeros(6)
             for i_bin, idxes in hkldata.binned("ml"):
+                llw = (hkldata.df.llweight * hkldata.df.robustweight).to_numpy()[idxes]
                 r = integr.ll_int_der1_ani(hkldata.df.I.to_numpy()[idxes], hkldata.df.SIGI.to_numpy()[idxes],
                                            k_ani[idxes], hkldata.binned_df["ml"].loc[i_bin, "S"],
                                            hkldata.df[fc_labs].to_numpy()[idxes], hkldata.binned_df["ml"].loc[i_bin, D_labs],
                                            hkldata.df.centric.to_numpy()[idxes]+1, hkldata.df.epsilon.to_numpy()[idxes],
-                                           hkldata.df.llweight.to_numpy()[idxes])
+                                           llw)
                 S2 = S2mat[:,idxes]
                 g += -numpy.nansum(S2 * r[:,0], axis=1) # k_ani is already multiplied in r
             return numpy.dot(g, adpdirs.T)
@@ -1320,11 +1328,12 @@ def refine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
             g = numpy.zeros(6)
             H = numpy.zeros((6, 6))
             for i_bin, idxes in hkldata.binned("ml"):
+                llw = (hkldata.df.llweight * hkldata.df.robustweight).to_numpy()[idxes]
                 r = integr.ll_int_der1_ani(hkldata.df.I.to_numpy()[idxes], hkldata.df.SIGI.to_numpy()[idxes],
                                            k_ani[idxes], hkldata.binned_df["ml"].loc[i_bin, "S"],
                                            hkldata.df[fc_labs].to_numpy()[idxes], list(hkldata.binned_df["ml"].loc[i_bin, D_labs]),
                                            hkldata.df.centric.to_numpy()[idxes]+1, hkldata.df.epsilon.to_numpy()[idxes],
-                                           hkldata.df.llweight.to_numpy()[idxes])
+                                           llw)
                 S2 = S2mat[:,idxes]
                 g += -numpy.nansum(S2 * r[:,0], axis=1) # k_ani is already multiplied in r
                 H += numpy.nansum(numpy.matmul(S2[None,:].T, S2.T[:,None]) * (r[:,0]**2)[:,None,None], axis=0)

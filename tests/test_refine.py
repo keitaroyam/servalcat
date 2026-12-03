@@ -347,6 +347,194 @@ refine:
         self.assertLess(stats[-1]["geom"]["summary"]["r.m.s.d."]["Centroid distances"], 0.3)
         self.assertLess(stats[-1]["geom"]["summary"]["r.m.s.d."]["Centroid angles"], 0.5)
 
+    def test_xtal_grad_and_fisher_multiplicity(self):
+        from servalcat.refine import xtal as refine_xtal_mod
+        from servalcat.xtal import sigmaa
+
+        def make_st(sg_name, cell_pars, pos_frac=(0.17, 0.29, 0.41), b_iso=45.0, occ=0.85):
+            st = gemmi.Structure()
+            st.spacegroup_hm = sg_name
+            st.cell = gemmi.UnitCell(*cell_pars)
+            model = gemmi.Model(1)
+            chain = gemmi.Chain("A")
+            res = gemmi.Residue()
+            res.name = "HOH"
+            res.seqid = gemmi.SeqId(1, " ")
+            atom = gemmi.Atom()
+            atom.name = "O"
+            atom.element = gemmi.Element("O")
+            atom.pos = st.cell.orthogonalize(gemmi.Fractional(*pos_frac))
+            atom.b_iso = b_iso
+            atom.occ = occ
+            res.add_atom(atom)
+            chain.add_residue(res)
+            model.add_chain(chain)
+            st.add_model(model)
+            st.assign_serial_numbers()
+            st.setup_entities()
+            return st
+
+        def make_hkldata(st, d_min, seed=42):
+            rng = numpy.random.default_rng(seed)
+            sg = st.find_spacegroup()
+            hkls = gemmi.make_miller_array(st.cell, sg, d_min)
+            df = pandas.DataFrame(hkls, columns=["H", "K", "L"])
+            hkldata = utils.hkl.HklData(st.cell, sg, df)
+            hkldata.calc_centric()
+            hkldata.calc_epsilon()
+            n = len(hkldata.df)
+            hkldata.df["FP"] = rng.uniform(5.0, 40.0, size=n)
+            hkldata.df["SIGFP"] = rng.uniform(0.5, 2.0, size=n)
+            hkldata.df["I"] = rng.uniform(-5.0, 800.0, size=n)
+            hkldata.df["SIGI"] = rng.uniform(5.0, 30.0, size=n)
+            hkldata.df["FREE"] = 0
+            hkldata.df["llweight"] = rng.uniform(0.5, 1.5, size=n)
+            hkldata.df["robustweight"] = rng.uniform(0.3, 1.0, size=n)
+            hkldata.df["FC0"] = numpy.zeros(n, dtype=numpy.complex128)
+            hkldata.df["FC"] = numpy.zeros(n, dtype=numpy.complex128)
+            hkldata.df["D0"] = 0.9
+            hkldata.df["S"] = 50.0
+            hkldata.setup_binning(min(2, max(1, n // 4)), "ml")
+            hkldata.setup_centric_and_selections("ml", "FP", 0)
+            hkldata.binned_df["ml"]["D0"] = 0.9
+            hkldata.binned_df["ml"]["S"] = 50.0
+            return hkldata
+
+        # 1) Check mlf/mli and D/S derivatives respect llweight * robustweight
+        st_ds = make_st("P 1 21 1", (16.0, 18.0, 17.0, 90.0, 102.0, 90.0))
+        hkld_ds = make_hkldata(st_ds, d_min=3.0, seed=7)
+        ll_ds = refine_xtal_mod.LL_Xtal(hkld_ds, 0, st_ds, gemmi.MonLib(), source="xray",
+                                        use_solvent=0, use_in_target="all", is_int=False)
+        ll_ds.update_fc()
+        idxes = numpy.arange(len(hkld_ds.df))
+        k_ani = numpy.ones(len(hkld_ds.df))
+        for f_val, f_der in ((sigmaa.mlf, sigmaa.deriv_mlf_wrt_D_S),
+                             (sigmaa.mli, sigmaa.deriv_mli_wrt_D_S)):
+            g_ana = f_der(hkld_ds.df, ["FC0"], numpy.array([0.9]), 50.0, k_ani, idxes)
+            eps_d = 1e-6
+            fd_D = (f_val(hkld_ds.df, ["FC0"], numpy.array([0.9 + eps_d]), 50.0, k_ani, idxes) -
+                    f_val(hkld_ds.df, ["FC0"], numpy.array([0.9 - eps_d]), 50.0, k_ani, idxes)) / (2 * eps_d)
+            fd_S = (f_val(hkld_ds.df, ["FC0"], numpy.array([0.9]), 50.0 + eps_d, k_ani, idxes) -
+                    f_val(hkld_ds.df, ["FC0"], numpy.array([0.9]), 50.0 - eps_d, k_ani, idxes)) / (2 * eps_d)
+            self.assertAlmostEqual(g_ana[0], fd_D, delta=max(abs(fd_D) * 1e-5, 1e-7))
+            self.assertAlmostEqual(g_ana[1], fd_S, delta=max(abs(fd_S) * 1e-5, 1e-7))
+
+        # 2) Check atomic gradient vn vs FD of calc_target across space groups & reflection classes
+        sg_cases = [
+            ("P 1", (20.0, 21.0, 22.0, 85.0, 95.0, 105.0)),
+            ("P -1", (20.0, 21.0, 22.0, 85.0, 95.0, 105.0)),
+            ("P 1 21 1", (20.0, 22.0, 21.0, 90.0, 102.0, 90.0)),
+            ("P 4", (20.0, 20.0, 22.0, 90.0, 90.0, 90.0)),
+            ("I 2 2 2", (20.0, 22.0, 24.0, 90.0, 90.0, 90.0)),
+        ]
+        subsets = ("all", "acentric_gen", "centric_gen", "axial_acentric", "axial_centric")
+        for sg_name, cell_pars in sg_cases:
+            st_base = make_st(sg_name, cell_pars)
+            hkldata = make_hkldata(st_base, d_min=3.0)
+            orig_llw = hkldata.df["llweight"].to_numpy().copy()
+            c_arr = hkldata.df.centric.to_numpy() + 1
+            eps_arr = hkldata.df.epsilon.to_numpy()
+            for is_int in (False, True):
+                for subset in subsets:
+                    if subset == "acentric_gen":
+                        mask = (c_arr == 1) & (eps_arr == 1)
+                    elif subset == "centric_gen":
+                        mask = (c_arr == 2) & (eps_arr == 1)
+                    elif subset == "axial_acentric":
+                        mask = (c_arr == 1) & (eps_arr > 1)
+                    elif subset == "axial_centric":
+                        mask = (c_arr == 2) & (eps_arr > 1)
+                    else:
+                        mask = numpy.ones(len(c_arr), dtype=bool)
+                    if not numpy.any(mask):
+                        continue
+                    st = make_st(sg_name, cell_pars)
+                    hkldata.df["llweight"] = numpy.where(mask, orig_llw, 0.0)
+                    ll_obj = refine_xtal_mod.LL_Xtal(hkldata, 0, st, gemmi.MonLib(), source="xray",
+                                                     use_solvent=0, use_in_target="all", is_int=is_int)
+                    params = RefineParams(st, refine_xyz=True, adp_mode=1, refine_occ=True, use_q_b_mixed=True)
+                    ll_obj.update_fc()
+                    ll_obj.calc_grad(params)
+                    vn = numpy.array(ll_obj.ll.vn, copy=True)
+
+                    atom = st[0][0][0][0]
+                    eps_fd = 1e-4
+                    fd_grad = numpy.zeros(5)
+                    for k in range(3):
+                        orig = [atom.pos.x, atom.pos.y, atom.pos.z]
+                        p = orig[:]; p[k] += eps_fd; atom.pos = gemmi.Position(*p)
+                        ll_obj.update_fc(); fp = ll_obj.calc_target()
+                        p = orig[:]; p[k] -= eps_fd; atom.pos = gemmi.Position(*p)
+                        ll_obj.update_fc(); fm = ll_obj.calc_target()
+                        atom.pos = gemmi.Position(*orig)
+                        fd_grad[k] = (fp - fm) / (2 * eps_fd)
+                    orig_b = atom.b_iso
+                    atom.b_iso = orig_b + eps_fd; ll_obj.update_fc(); fp = ll_obj.calc_target()
+                    atom.b_iso = orig_b - eps_fd; ll_obj.update_fc(); fm = ll_obj.calc_target()
+                    atom.b_iso = orig_b; fd_grad[3] = (fp - fm) / (2 * eps_fd)
+                    orig_q = atom.occ
+                    atom.occ = orig_q + eps_fd; ll_obj.update_fc(); fp = ll_obj.calc_target()
+                    atom.occ = orig_q - eps_fd; ll_obj.update_fc(); fm = ll_obj.calc_target()
+                    atom.occ = orig_q; fd_grad[4] = (fp - fm) / (2 * eps_fd)
+
+                    rel_err = numpy.linalg.norm(vn - fd_grad) / max(numpy.linalg.norm(fd_grad), 1e-12)
+                    self.assertLess(rel_err, 0.03, msg=f"{sg_name} is_int={is_int} subset={subset}")
+
+        # 3) Check Fisher diagonal multiplicity vs exact cell-averaged d2L/dq2 at FP -> 0
+        # On a 5x5x5 fractional lattice with |h|,|k|,|l| <= 2, all non-zero inter-mate
+        # Fourier cross-terms integrate to zero identically.
+        fisher_sgs = [
+            ("P 1", (10.0, 10.5, 11.0, 85.0, 95.0, 105.0)),
+            ("P -1", (10.0, 10.5, 11.0, 85.0, 95.0, 105.0)),
+            ("P 1 21 1", (10.0, 11.0, 10.5, 90.0, 102.0, 90.0)),
+            ("P 4", (10.5, 10.5, 11.5, 90.0, 90.0, 90.0)),
+            ("I 2 2 2", (10.5, 11.5, 12.5, 90.0, 90.0, 90.0)),
+        ]
+        grid_1d = numpy.arange(5, dtype=float) / 5.0
+        frac_pts = [(u, v, w) for u in grid_1d for v in grid_1d for w in grid_1d]
+        for sg_name, cell_pars in fisher_sgs:
+            st0 = make_st(sg_name, cell_pars, b_iso=30.0, occ=1.0)
+            hkldata = make_hkldata(st0, d_min=4.5, seed=99)
+            hkldata.df["FP"] = 1e-12
+            hkldata.df["SIGFP"] = 1.0
+            orig_llw = hkldata.df["llweight"].to_numpy().copy()
+            c_arr = hkldata.df.centric.to_numpy() + 1
+            eps_arr = hkldata.df.epsilon.to_numpy()
+            for subset in ("acentric_gen", "centric_gen", "axial_acentric", "axial_centric"):
+                if subset == "acentric_gen":
+                    mask = (c_arr == 1) & (eps_arr == 1)
+                elif subset == "centric_gen":
+                    mask = (c_arr == 2) & (eps_arr == 1)
+                elif subset == "axial_acentric":
+                    mask = (c_arr == 1) & (eps_arr > 1)
+                else:
+                    mask = (c_arr == 2) & (eps_arr > 1)
+                if not numpy.any(mask):
+                    continue
+                st = make_st(sg_name, cell_pars, b_iso=30.0, occ=1.0)
+                hkldata.df["llweight"] = numpy.where(mask, orig_llw, 0.0)
+                ll_obj = refine_xtal_mod.LL_Xtal(hkldata, 0, st, gemmi.MonLib(), source="xray",
+                                                 use_solvent=0, use_in_target="all", is_int=False)
+                params = RefineParams(st, refine_xyz=False, adp_mode=0, refine_occ=True, use_q_b_mixed=False)
+                ll_obj.update_fc()
+                ll_obj.calc_grad(params)
+                self.assertEqual(len(ll_obj.ll.pp1), 1)
+                h_qq_ana = float(ll_obj.ll.fisher_spmat.diagonal()[0])
+
+                # At FP -> 0, L(q) = L(0) + 0.5 * H_qq * q^2 exactly
+                hkldata.df["FC0"] = 0j
+                l0 = ll_obj.calc_target()
+                atom = st[0][0][0][0]
+                atom.occ = 1.0
+                h_qq_vals = []
+                for frac in frac_pts:
+                    atom.pos = st.cell.orthogonalize(gemmi.Fractional(*frac))
+                    ll_obj.update_fc()
+                    h_qq_vals.append(2.0 * (ll_obj.calc_target() - l0))
+                h_qq_exact = float(numpy.mean(h_qq_vals))
+                self.assertAlmostEqual(h_qq_ana / h_qq_exact, 1.0, delta=0.03,
+                                       msg=f"{sg_name} subset={subset}")
+
 if __name__ == '__main__':
     unittest.main()
 
