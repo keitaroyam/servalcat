@@ -969,25 +969,46 @@ class Refine:
                     ofs.write("{} {}\n".format(s, fval))
             quit()
 
+        grad0 = numpy.array(self.geom.geom.target.vn, copy=True)
+        if self.ll is not None:
+            grad0 += weight * numpy.array(self.ll.ll.vn)
+
         ret = True # success
         shift_scale = 1
         for i in range(3):
             shift_scale = 1/2**i
             dx2 = self.scale_shifts(dx, shift_scale)
+            dg0 = -float(numpy.dot(grad0, dx2))
             self.set_x(x0 - dx2)
             f1 = self.calc_target(weight, target_only=True)
             logger.writeln("f1, {}= {:.4e}".format(i, f1))
-            if f1 < f0: break
+            if i == 0 and self.ll is not None and dg0 < 0 and f1 < f0 and (f1 - f0) > 0.30 * dg0:
+                denom = 2.0 * (f1 - f0 - dg0)
+                if denom > 0:
+                    alpha_q = float(numpy.clip(-dg0 / denom, 0.25, 0.75))
+                    dx_q = self.scale_shifts(dx, alpha_q)
+                    self.set_x(x0 - dx_q)
+                    fq = self.calc_target(weight, target_only=True)
+                    logger.writeln("f1, q({:.2f})= {:.4e}".format(alpha_q, fq))
+                    if fq < f1:
+                        shift_scale = alpha_q
+                        dx2 = dx_q
+                        f1 = fq
+                    else:
+                        self.set_x(x0 - dx2)
+            if f1 < f0:
+                break
         else:
             ret = False
             logger.writeln("WARNING: function not minimised")
             #self.set_x(x0) # Refmac accepts it even when function increases
 
-        self.prev_shift = dx
+        self.prev_shift = dx2
         return ret, shift_scale, f1
 
     def run_cycles(self, ncycles, weight=1, weight_adjust=False, debug=False,
-                   weight_adjust_bond_rmsz_range=(0.5, 1.), stats_json_out=None):
+                   weight_adjust_bond_rmsz_range=(0.5, 1.), stats_json_out=None,
+                   weight_adjust_max_angle_rmsz=1.2):
         self.print_weights()
         stats = [{"Ncyc": 0}]
         self.params.ensure_occ_constraints()
@@ -1067,14 +1088,46 @@ class Refine:
                 utils.model.adp_analysis(self.st)
             if (weight_adjust and self.params.is_refined(Type.X) and not self.unrestrained and self.ll is not None and
                 len(stats) > 2 and "Bond distances, non H" in stats[-1]["geom"]["summary"].index):
-                rmsz = stats[-1]["geom"]["summary"]["r.m.s.Z"]["Bond distances, non H"]
-                rmsz0 = stats[-2]["geom"]["summary"]["r.m.s.Z"]["Bond distances, non H"]
-                if rmsz > weight_adjust_bond_rmsz_range[1] and rmsz > rmsz0:
-                    weight /= 1.1
-                elif rmsz < weight_adjust_bond_rmsz_range[0] and rmsz0 < weight_adjust_bond_rmsz_range[0] and rmsz < rmsz0:
-                    weight *= 1.3
+                gsum = stats[-1]["geom"]["summary"]["r.m.s.Z"]
+                gsum0 = stats[-2]["geom"]["summary"]["r.m.s.Z"]
+                rmsz = float(gsum["Bond distances, non H"])
+                rmsz0 = float(gsum0["Bond distances, non H"])
+                w_prev = weight
+                z_low, z_high = float(weight_adjust_bond_rmsz_range[0]), float(weight_adjust_bond_rmsz_range[1])
+                z_mid = 0.5 * (z_low + z_high)
+                rmsz_ang = None
+                over_ang = 0.0
+                over_ang0 = 0.0
+                if (weight_adjust_max_angle_rmsz is not None and weight_adjust_max_angle_rmsz > 0 and
+                    "Bond angles, non H" in gsum.index and "Bond angles, non H" in gsum0.index):
+                    rmsz_ang = float(gsum["Bond angles, non H"])
+                    rmsz_ang0 = float(gsum0["Bond angles, non H"])
+                    over_ang = rmsz_ang / float(weight_adjust_max_angle_rmsz)
+                    over_ang0 = rmsz_ang0 / float(weight_adjust_max_angle_rmsz)
+                if (z_high > 0 and rmsz > z_high) or over_ang > 1.0:
+                    # Skip cutting weight only if geometry is already relaxing rapidly (>15%/cycle, e.g. from --randomize).
+                    # Damped proportional step using empirical elasticity d(ln bond_rmsZ)/d(ln w) ~ 0.62 (0.35 for angle).
+                    fac = 1.0
+                    if z_high > 0 and rmsz > z_high and rmsz >= 0.85 * rmsz0:
+                        z_goal_hi = 0.5 * (z_mid + z_high)
+                        fac = min(fac, float((z_goal_hi / rmsz) ** 1.15))
+                    if over_ang > 1.0 and over_ang >= 0.85 * over_ang0:
+                        fac = min(fac, float((0.95 / over_ang) ** 1.30))
+                    if fac < 1.0:
+                        weight *= float(numpy.clip(fac, 0.50, 1.0 / 1.08))
                 elif rmsz > 1.5 * rmsz0:
                     weight /= 1.1
+                elif rmsz < z_low and rmsz0 < z_low and over_ang <= 0.90:
+                    z_goal_lo = 0.5 * (z_mid + z_low)
+                    if rmsz * (rmsz / max(rmsz0, 0.05)) < z_goal_lo:
+                        fac = float(numpy.clip((z_goal_lo / max(rmsz, 0.05)) ** 1.15, 1.08, 1.75))
+                        weight *= fac
+                if weight != w_prev:
+                    ang_msg = f", angle_rmsZ= {rmsz_ang:.3f}" if rmsz_ang is not None else ""
+                    logger.writeln(
+                        f"Adjusting weight: {w_prev:.4e} -> {weight:.4e} "
+                        f"(bond_rmsZ= {rmsz:.3f}{ang_msg})"
+                    )
             if self.st_traj is not None:
                 self.st_traj.add_model(self.st[0])
                 self.st_traj[-1].num = len(self.st_traj) - 1

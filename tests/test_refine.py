@@ -55,6 +55,52 @@ class TestRefine(unittest.TestCase):
         self.assertGreater(stats[-1]["data"]["summary"]["CCIfreeavg"], 0.70)
         self.assertGreater(stats[-1]["data"]["summary"]["CCIworkavg"], 0.91)
 
+    def test_refine_xtal_weight_and_adjust(self):
+        from servalcat.refine.refine_xtal import calc_opa_weight, default_target_bond_rmsz_range
+        mtzin = os.path.join(root, "5e5z", "5e5z.mtz.gz")
+        pdbin = os.path.join(root, "5e5z", "5e5z.pdb.gz")
+        mtz = gemmi.read_mtz_file(mtzin)
+        i_arr = mtz.column_with_label("I").array
+        n_obs = int(numpy.sum(numpy.isfinite(i_arr)))
+        d_min = float(mtz.resolution_high())
+        st = gemmi.read_structure(pdbin)
+        n_atoms = sum(1 for cra in st[0].all() if not cra.atom.is_hydrogen())
+
+        # 1) Default C2_opa initial weight
+        sys.argv = ["", "refine_xtal_norefmac", "--model", pdbin,
+                    "--hklin", mtzin, "-s", "xray", "--labin", "I,SIGI,FREE",
+                    "--nbins", "5", "--ncycle", "2", "--no_weight_adjust", "-o", "opa_run"]
+        main()
+        with open("opa_run_stats.json") as f:
+            st_opa = json.load(f)
+        self.assertAlmostEqual(
+            st_opa[1]["weight"],
+            calc_opa_weight(n_obs, n_atoms),
+            places=5,
+        )
+
+        # 2) Resolution-aware weight_adjust brings inflated and tiny weights into target rmsZ band
+        exp_band = default_target_bond_rmsz_range(d_min)
+        sys.argv = ["", "refine_xtal_norefmac", "--model", pdbin,
+                    "--hklin", mtzin, "-s", "xray", "--labin", "I,SIGI,FREE",
+                    "--nbins", "5", "--ncycle", "8", "--weight", "25.0",
+                    "-o", "highw_improved"]
+        main()
+        with open("highw_improved_stats.json") as f:
+            st_imp = json.load(f)
+        self.assertLess(st_imp[-1]["weight"], 10.0)
+        self.assertLessEqual(st_imp[-1]["geom"]["summary"]["r.m.s.Z"]["Bond distances, non H"], exp_band[1] + 0.05)
+
+        sys.argv = ["", "refine_xtal_norefmac", "--model", pdbin,
+                    "--hklin", mtzin, "-s", "xray", "--labin", "I,SIGI,FREE",
+                    "--nbins", "5", "--ncycle", "8", "--weight", "0.25",
+                    "-o", "loww_improved"]
+        main()
+        with open("loww_improved_stats.json") as f:
+            st_low = json.load(f)
+        self.assertGreater(st_low[-1]["weight"], 1.0)
+        self.assertGreaterEqual(st_low[-1]["geom"]["summary"]["r.m.s.Z"]["Bond distances, non H"], exp_band[0] - 0.05)
+
     def test_refine_xtal(self):
         mtzin = os.path.join(root, "5e5z", "5e5z.mtz.gz")
         pdbin = os.path.join(root, "5e5z", "5e5z.pdb.gz")

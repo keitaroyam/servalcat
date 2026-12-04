@@ -72,8 +72,8 @@ def add_arguments(parser):
                         help="refinement weight (default: auto)")
     parser.add_argument('--no_weight_adjust', action='store_true', 
                         help='Do not adjust weight during refinement')
-    parser.add_argument('--target_bond_rmsz_range', nargs=2, type=float, default=[0.5, 1.],
-                        help='Bond rmsz range for weight adjustment (default: %(default)s)')
+    parser.add_argument('--target_bond_rmsz_range', nargs=2, type=float, default=None,
+                        help='Bond rmsz range for weight adjustment (default: resolution-dependent)')
     parser.add_argument('--ncsr', action='store_true', 
                         help='Use local NCS restraints')
     parser.add_argument('--adpr_weight', type=float, default=1.,
@@ -129,6 +129,17 @@ def parse_args(arg_list):
     add_arguments(parser)
     return parser.parse_args(arg_list)
 # parse_args()
+
+def default_target_bond_rmsz_range(d_min):
+    z_target = float(numpy.clip(1.25 - 0.30 * float(d_min), 0.42, 0.90))
+    return [round(max(0.35, z_target - 0.15), 4), round(min(1.00, z_target + 0.15), 4)]
+# default_target_bond_rmsz_range()
+
+def calc_opa_weight(n_obs, n_atoms_xyz):
+    opa = max(float(n_obs) / max(1, int(n_atoms_xyz)), 1e-3)
+    w_raw = float(numpy.exp(2.0761 - 0.3820 * numpy.log(opa)))
+    return float(numpy.clip(w_raw, 0.2, 25.0))
+# calc_opa_weight()
 
 def set_prefix(args):
     if not args.output_prefix:
@@ -259,14 +270,7 @@ def main(args):
     # initialize values
     utils.model.reset_adp(st[0], args.bfactor, args.adp)
     utils.model.initialize_values(st[0], refine_cfg.initialisation)
-        
-    # auto weight
-    if args.weight is None:
-        logger.writeln("Estimating weight using resolution")
-        reso = hkldata.d_min_max()[0]
-        args.weight = numpy.exp(reso * 0.9104 + 0.2162)
-        logger.writeln(" Will use weight= {:.2f}".format(args.weight))
-        
+
     if args.ncsr:
         ncslist = utils.restraints.prepare_ncs_restraints(st)
     else:
@@ -279,6 +283,41 @@ def main(args):
                                  refine_occ=args.refine_all_occ,
                                  refine_dfrac=args.refine_dfrac, cfg=refine_cfg,
                                  exclude_h_ll=not args.refine_h)
+
+    obs_lab = "I" if is_int else "FP"
+    reso = float(hkldata.d_min_max(labs=[obs_lab])[0])
+    if args.target_bond_rmsz_range is None:
+        bond_rmsz_range = default_target_bond_rmsz_range(reso)
+        if not args.no_weight_adjust and not args.unrestrained:
+            logger.writeln(
+                "Target bond rmsZ range for d_min= {:.2f} A: [{:.2f}, {:.2f}]".format(
+                    reso, bond_rmsz_range[0], bond_rmsz_range[1]
+                )
+            )
+    else:
+        bond_rmsz_range = list(args.target_bond_rmsz_range)
+
+    # auto weight
+    if args.weight is None:
+        logger.writeln("Estimating weight using observations-per-atom ratio")
+        n_obs = int(numpy.sum(numpy.isfinite(hkldata.df[obs_lab].to_numpy())))
+        t_x = ext.RefineParams.Type.X
+        n_atoms_ll = sum(
+            1 for idx in refine_params.param_to_atom(t_x)
+            if not refine_params.is_excluded_ll(idx, t_x)
+        )
+        if n_atoms_ll <= 0:
+            n_atoms_ll = sum(
+                1 for cra in st[0].all()
+                if args.refine_h or not cra.atom.is_hydrogen()
+            )
+        n_atoms_eff = max(1, n_atoms_ll)
+        args.weight = calc_opa_weight(n_obs, n_atoms_eff)
+        logger.writeln(
+            " n_obs= {}, n_atoms= {}, obs/atom= {:.2f} -> Will use weight= {:.2f}".format(
+                n_obs, n_atoms_eff, float(n_obs) / n_atoms_eff, args.weight
+            )
+        )
     geom = Geom(st, topo, monlib, refine_params, refine_cfg,
                 shake_rms=args.randomize, adpr_w=args.adpr_weight, occr_w=args.occr_weight, refmackwds=refmackwds,
                 unrestrained=args.unrestrained or args.jellyonly, use_nucleus=use_nucleus,
@@ -321,7 +360,7 @@ def main(args):
 
     stats = refiner.run_cycles(args.ncycle, weight=args.weight,
                                weight_adjust=not args.no_weight_adjust,
-                               weight_adjust_bond_rmsz_range=args.target_bond_rmsz_range,
+                               weight_adjust_bond_rmsz_range=bond_rmsz_range,
                                stats_json_out=args.output_prefix + "_stats.json")
     update_meta(st, stats[-1], ll)
     st.meta.software = software_items + st.meta.software
