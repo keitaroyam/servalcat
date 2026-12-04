@@ -66,11 +66,7 @@ class XtalTests(unittest.TestCase):
                                       [0.710597, 0.885667, 0.96053 , 0.949096, 1.007215, 1.071185,
                                        1.086722, 1.125288, 1.139612, 1.146343],
                                       rtol=1e-2)
-        #numpy.testing.assert_allclose(hkldata.binned_df["ml"].D1,
-        #                              [2.974164e-01, 5.624910e-08, 2.500540e-10, 3.980775e-10,
-        #                               7.638667e-07, 8.243909e-08, 1.000051e+00, 9.999994e-01,
-        #                               9.999997e-01, 1.000001e+00],
-        #                              rtol=1e-5)
+        numpy.testing.assert_allclose(hkldata.binned_df["ml"].D1, 1.0, rtol=1e-5)
         numpy.testing.assert_allclose(hkldata.binned_df["ml"].S,
                                       [67.11466 , 64.840821, 51.944463, 49.493034, 50.935392,
                                        81.079998, 81.487711, 67.184723, 18.247524, 32.57622],
@@ -89,10 +85,27 @@ class XtalTests(unittest.TestCase):
                                       [0.71153 , 0.886189, 0.962223, 0.94675 , 1.009506,
                                        1.073513, 1.09429 , 1.129832, 1.124841, 1.136765],
                                       rtol=1e-2)
+        numpy.testing.assert_allclose(hkldata.binned_df["ml"].D1, 1.0, rtol=1e-5)
         numpy.testing.assert_allclose(hkldata.binned_df["ml"].S,
                                       [67.682414, 63.737851, 52.117235, 62.47904 , 54.774844,
                                        83.194533, 87.231342, 70.089391, 64.788622, 34.69287],
                                       rtol=1e-2)
+
+    def test_sigmaa_int_solvent(self):
+        hklin = os.path.join(root, "1l2h", "1l2h.mtz.gz")
+        xyzin = os.path.join(root, "1l2h", "1l2h.cif.gz")
+        args = sigmaa.parse_args(["--hklin", hklin, "--model", xyzin, "--prefer_intensity",
+                                  "--nbins", "8", "--nbins_ml", "8", "--source", "xray"])
+        hkldata = sigmaa.main(args)
+        os.remove("sigmaa.mtz")
+        d0 = hkldata.binned_df["ml"].D0.to_numpy()
+        d1 = hkldata.binned_df["ml"].D1.to_numpy()
+        s = hkldata.binned_df["ml"].S.to_numpy()
+        self.assertGreater(hkldata.binned_df["ml"]["Mn(|D1*Fbulk|)"].iloc[0], 0.0)
+        self.assertTrue(numpy.all(numpy.isfinite(d0)) and numpy.all((d0 > 0.1) & (d0 < 3.0)))
+        self.assertTrue(numpy.all(numpy.isfinite(d1)) and numpy.all((d1 > 1e-4) & (d1 < 3.0)))
+        self.assertTrue(numpy.all(numpy.isfinite(s)) and numpy.all(s > 0))
+        self.assertLess(d1[-1], d0[-1])
 
     def test_fw(self):
         mtzin = os.path.join(root, "5e5z", "5e5z.mtz.gz")

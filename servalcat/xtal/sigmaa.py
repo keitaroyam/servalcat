@@ -948,6 +948,39 @@ def determine_mlf_params_from_cc(hkldata, fc_labs, D_labs, use="all", smoothing=
     smooth_params(hkldata, D_labs, smoothing)
 # determine_mlf_params_from_cc()
 
+def _calc_s0_n_eff(hkldata, b_aniso):
+    if "S0" not in hkldata.binned_df["ml"] or "SIGI" not in hkldata.df:
+        return None
+    k_ani_s0 = numpy.ones(len(hkldata.df.index)) if b_aniso is None else numpy.asarray(hkldata.debye_waller_factors(b_cart=b_aniso))
+    sig_i = hkldata.df.SIGI.to_numpy()
+    eps_s0 = hkldata.df.epsilon.to_numpy()
+    c_s0 = hkldata.df.centric.to_numpy() + 1
+    llw_s0 = hkldata.df.llweight.to_numpy()
+    ret = {}
+    for i_bin, b_idx in hkldata.binned("ml"):
+        s0_val = hkldata.binned_df["ml"].loc[i_bin, "S0"]
+        valid_b = numpy.isfinite(sig_i[b_idx]) & (sig_i[b_idx] > 0) & (llw_s0[b_idx] > 0)
+        if numpy.any(valid_b):
+            bb = b_idx[valid_b]
+            seps2 = (eps_s0[bb] * s0_val)**2
+            sig_iso2 = (sig_i[bb] / numpy.maximum(k_ani_s0[bb]**2, 1e-30))**2
+            ret[i_bin] = float(numpy.sum(llw_s0[bb] * c_s0[bb] * seps2 / numpy.maximum(c_s0[bb] * seps2 + sig_iso2, 1e-30)))
+        else:
+            ret[i_bin] = 0.0
+    return ret
+
+def _clamp_S_with_S0(hkldata, b_aniso):
+    if "S0" not in hkldata.binned_df["ml"]:
+        return
+    n_eff_map = _calc_s0_n_eff(hkldata, b_aniso)
+    if n_eff_map is None:
+        hkldata.binned_df["ml"]["S"] = hkldata.binned_df["ml"][["S", "S0"]].min(axis=1)
+    else:
+        for i_bin, _ in hkldata.binned("ml"):
+            if n_eff_map.get(i_bin, 0.0) >= 5.0:
+                s0_val = hkldata.binned_df["ml"].loc[i_bin, "S0"]
+                hkldata.binned_df["ml"].loc[i_bin, "S"] = min(hkldata.binned_df["ml"].loc[i_bin, "S"], s0_val)
+
 def initialize_ml_params(hkldata, use_int, D_labs, b_aniso, use, twin_data=None):
     hkldata.binned_df["ml"]["n_ref"] = 0
     # Initial values
@@ -957,6 +990,9 @@ def initialize_ml_params(hkldata, use_int, D_labs, b_aniso, use, twin_data=None)
     lab_obs = "I" if use_int else "FP"
     centric_and_selections = hkldata.centric_and_selections["ml"]
     eps = hkldata.df.epsilon.to_numpy()
+    has_s0 = "S0" in hkldata.binned_df["ml"]
+    s0_neff_map = _calc_s0_n_eff(hkldata, b_aniso) if has_s0 else None
+    last_valid_sa = 0.975
     for i_bin, _ in hkldata.binned("ml"):
         if use == "all":
             idxes = numpy.concatenate([sel[i] for sel in centric_and_selections[i_bin] for i in (1,2)])
@@ -969,53 +1005,128 @@ def initialize_ml_params(hkldata, use_int, D_labs, b_aniso, use, twin_data=None)
         if numpy.sum(valid_sel) < 3:
             continue
         idxes = idxes[valid_sel]
-        if use_int:
-            Io = hkldata.df.I.to_numpy()[idxes]
-        else:
-            Io = hkldata.df.FP.to_numpy()[idxes]**2
-        Io /= k_ani[idxes]**2 * eps[idxes]
+        kani2_eps = k_ani[idxes]**2 * eps[idxes]
+        if not use_int:
+            Io = hkldata.df.FP.to_numpy()[idxes]**2 / kani2_eps
+            if twin_data:
+                Ic = twin_data.i_calc_twin()[idxes]
+            else:
+                Ic = numpy.abs(hkldata.df.FC.to_numpy()[idxes])**2
+            Ic /= eps[idxes]
+            w = hkldata.df.llweight[idxes].to_numpy().copy()
+            D2, S = numpy.nan, numpy.nan
+            for itr in range(5):
+                w_sum = numpy.sum(w)
+                if w_sum <= 0:
+                    break
+                mean_x = numpy.sum(w * Ic) / w_sum
+                mean_y = numpy.sum(w * Io) / w_sum
+                cov_xy = numpy.sum(w * (Ic - mean_x) * (Io - mean_y))
+                var_x = numpy.sum(w * (Ic - mean_x)**2)
+                if var_x > 1e-8:
+                    D2 = cov_xy / var_x
+                    S = mean_y - D2 * mean_x
+                    if D2 < 0:
+                        D2 = 0.
+                        S = max(mean_y * 0.01, 0.01) # TODO use Wilson Sigma
+                    elif S <= 1e-6:
+                        S = max(mean_y * 0.01, 0.01)
+                        num = numpy.sum(w * (Io - S) * Ic)
+                        den = numpy.sum(w * Ic**2)
+                        D2 = max(0.0, num / den) if den > 1e-8 else 0.
+                else:
+                    D2 = 0.
+                    S = max(mean_y * 0.01, 0.01)
+                    break
+                r = Io - (D2 * Ic + S)
+                scale = max(1.4826 * numpy.median(numpy.abs(r)), 1e-6)
+                huber_w = numpy.where(numpy.abs(r) / scale <= 1.345, 1, 1.345 / (numpy.abs(r) / scale))
+                w = hkldata.df.llweight[idxes].to_numpy().copy() * huber_w
+            if D2 > 0:
+                D = numpy.sqrt(D2)
+            else:
+                D = numpy.nan
+                S = max(mean_y, 0.01)
+            hkldata.binned_df["ml"].loc[i_bin, D_labs] = min(D, 2)
+            hkldata.binned_df["ml"].loc[i_bin, "S"] = S
+            continue
+
+        Io = hkldata.df.I.to_numpy()[idxes] / kani2_eps
         if twin_data:
             Ic = twin_data.i_calc_twin()[idxes]
         else:
             Ic = numpy.abs(hkldata.df.FC.to_numpy()[idxes])**2
         Ic /= eps[idxes]
 
-        w = hkldata.df.llweight[idxes].to_numpy().copy()
+        s0_bin_raw = hkldata.binned_df["ml"].loc[i_bin, "S0"] if has_s0 else max(numpy.nanmedian(Ic), 1e-3)
+        k_ani2_bin = k_ani[idxes]**2
+        w_base = hkldata.df.llweight[idxes].to_numpy() * (k_ani2_bin**2)
+        w = w_base.copy()
+        w_sum0 = numpy.sum(w_base)
+        mean_x0 = numpy.sum(w_base * Ic) / w_sum0 if w_sum0 > 0 else max(numpy.nanmedian(Ic), 1e-3)
+        if has_s0 and s0_neff_map is not None and s0_neff_map.get(i_bin, 0.0) < 5.0:
+            alpha_s0 = max(0.0, s0_neff_map.get(i_bin, 0.0) / 5.0)
+            s0_bin = alpha_s0 * s0_bin_raw + (1.0 - alpha_s0) * max(mean_x0, s0_bin_raw)
+        else:
+            s0_bin = s0_bin_raw
         D2, S = numpy.nan, numpy.nan
+        mean_x, mean_y = numpy.nan, numpy.nan
         for itr in range(5):
             w_sum = numpy.sum(w)
             if w_sum <= 0:
                 break
             mean_x = numpy.sum(w * Ic) / w_sum
-            mean_y = numpy.sum(w * Io) / w_sum
-            cov_xy = numpy.sum(w * (Ic - mean_x) * (Io - mean_y))
+            mean_y_obs = numpy.sum(w * Io) / w_sum
+            mean_y = max(mean_y_obs, s0_bin) if has_s0 else mean_y_obs
+            cov_xy = numpy.sum(w * (Ic - mean_x) * (Io - mean_y_obs))
             var_x = numpy.sum(w * (Ic - mean_x)**2)
-            if var_x > 1e-8:
+            if var_x > 1e-8 and mean_y > 0:
                 D2 = cov_xy / var_x
                 S = mean_y - D2 * mean_x
+                s_min_frac = max(0.05, 1.0 - last_valid_sa**2) if has_s0 else 0.05
                 if D2 < 0:
                     D2 = 0.
-                    S = max(mean_y * 0.01, 0.01) # TODO use Wilson Sigma
-                elif S <= 1e-6:
-                    S = max(mean_y * 0.01, 0.01)
-                    num = numpy.sum(w * (Io - S) * Ic)
-                    den = numpy.sum(w * Ic**2)
-                    D2 = max(0.0, num / den) if den > 1e-8 else 0.
+                    S = max(mean_y, 0.01)
+                elif S <= s_min_frac * mean_y:
+                    S = max(mean_y * s_min_frac, 0.01)
+                    if has_s0:
+                        D2 = max(0.0, (mean_y - S) / mean_x) if mean_x > 1e-8 else 0.
+                    else:
+                        num = numpy.sum(w * (Io - S) * Ic)
+                        den = numpy.sum(w * Ic**2)
+                        D2 = max(0.0, num / den) if den > 1e-8 else 0.
             else:
                 D2 = 0.
-                S = max(mean_y * 0.01, 0.01)
+                S = max(mean_y, 0.01)
                 break
-            # Huber reweighting
-            r = Io - (D2 * Ic + S)
+            # Huber reweighting in the observed (anisotropy-scaled) frame
+            r = k_ani2_bin * (Io - (D2 * Ic + S))
             scale = max(1.4826 * numpy.median(numpy.abs(r)), 1e-6)
-            huber_w = numpy.where(numpy.abs(r) / scale <= 1.345, 1, 1.345 / (numpy.abs(r) / scale))
-            w = hkldata.df.llweight[idxes].to_numpy().copy() * huber_w
+            huber_w = numpy.where(numpy.abs(r) / scale <= 1.345, 1., 1.345 / (numpy.abs(r) / scale))
+            w = w_base * huber_w
         
-        if D2 > 0:
-            D = numpy.sqrt(D2)
+        if D2 > 0 and mean_x > 0 and mean_y > 0:
+            if has_s0:
+                scale_s0 = s0_bin / mean_y
+                D2 *= scale_s0
+                S *= scale_s0
+            D = min(numpy.sqrt(D2), 2.0)
+            sa = min(last_valid_sa, D * numpy.sqrt(mean_x / (s0_bin if has_s0 else mean_y)))
+            if i_bin >= 3:
+                last_valid_sa = 0.5 * last_valid_sa + 0.5 * sa
+            if has_s0:
+                D = min(2.0, sa * numpy.sqrt(s0_bin / mean_x))
+                S = max(s0_bin - D**2 * mean_x, s0_bin * 0.05)
         else:
-            D = numpy.nan
-            S = max(mean_y, 0.01)
+            if has_s0 and mean_x > 0 and s0_bin > 0:
+                last_valid_sa *= 0.8
+                D = min(2.0, last_valid_sa * numpy.sqrt(s0_bin / mean_x))
+                S = max(s0_bin * 0.05, s0_bin - D**2 * mean_x)
+                for D_lab in D_labs:
+                    logger.writeln(f"WARNING: negative {D_lab} is detected in bin {i_bin}; replacing with 0.8 * sigmaA")
+            else:
+                D = numpy.nan
+                S = max(s0_bin if has_s0 else mean_y, 0.01)
         hkldata.binned_df["ml"].loc[i_bin, D_labs] = min(D, 2) # safe capping?
         hkldata.binned_df["ml"].loc[i_bin, "S"] = S
 
@@ -1027,8 +1138,7 @@ def initialize_ml_params(hkldata, use_int, D_labs, b_aniso, use, twin_data=None)
                 logger.writeln(f"WARNING: negative {D_lab} is detected in bin {i_bin}; replacing with 0.8 * {last_valid_D}")
             last_valid_D = hkldata.binned_df["ml"].loc[i_bin, D_lab]
 
-    if "S0" in hkldata.binned_df["ml"]:
-        hkldata.binned_df["ml"]["S"] = hkldata.binned_df["ml"][["S", "S0"]].min(axis=1)
+    _clamp_S_with_S0(hkldata, b_aniso)
             
     if twin_data:
         twin_data.ml_scale[:] = hkldata.binned_df["ml"].loc[:, D_labs]
@@ -1051,6 +1161,20 @@ def refine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
             i = 1 if use == "work" else 2
             return numpy.concatenate([sel[i] for sel in centric_and_selections[i_bin]])
 
+    s2_bin_ml = (0.5 / hkldata.binned_df["ml"][["d_min", "d_max"]]**2).sum(axis=1).to_numpy()
+    mu_delta_ml = -0.25 * 45.0 * numpy.maximum(0.0, s2_bin_ml - 0.09)
+    active_sec = [True]
+    if not single_D and len(fc_labs) > 1:
+        for j in range(1, len(fc_labs)):
+            if twin_data:
+                af = numpy.nanmax(numpy.abs(twin_data.f_calc[:, j]))
+            else:
+                af = numpy.nanmax(numpy.abs(hkldata.df[fc_labs[j]].to_numpy()))
+            is_act = bool(numpy.isfinite(af) and af > 1e-9)
+            active_sec.append(is_act)
+            if not is_act:
+                hkldata.binned_df["ml"][D_labs[j]] = 1.0
+
     refpar = "all"
     for i_cyc in range(n_cycle):
         t0 = time.time()
@@ -1063,34 +1187,58 @@ def refine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
                 logger.writeln("WARNING: bin {} has no sufficient reflections".format(i_bin))
                 continue
 
+            def _apply_inactive_Ds(Ds_in):
+                Ds_out = numpy.array(Ds_in, dtype=float, copy=True)
+                if not single_D and len(fc_labs) > 1:
+                    for j in range(1, len(fc_labs)):
+                        if not active_sec[j]:
+                            Ds_out[j] = 1.0
+                return Ds_out
+
             def target(x):
                 if refpar == "all":
-                    Ds = trans.D(x[:len(fc_labs)])
+                    Ds = _apply_inactive_Ds(trans.D(x[:len(fc_labs)]))
                     S = trans.S(x[-1])
                 elif refpar == "D":
-                    Ds = trans.D(x[:len(fc_labs)])
+                    Ds = _apply_inactive_Ds(trans.D(x[:len(fc_labs)]))
                     S = hkldata.binned_df["ml"].loc[i_bin, "S"]
                 else:
-                    Ds = [hkldata.binned_df["ml"].loc[i_bin, lab] for lab in D_labs]
+                    Ds = _apply_inactive_Ds([hkldata.binned_df["ml"].loc[i_bin, lab] for lab in D_labs])
                     S = trans.S(x[-1])
 
                 if twin_data:
-                    return mltwin(hkldata.df, twin_data, Ds, S, k_ani, idxes, i_bin)
+                    val = mltwin(hkldata.df, twin_data, Ds, S, k_ani, idxes, i_bin)
                 else:
                     f = mli if use_int else mlf
-                    return f(hkldata.df, fc_labs, Ds, S, k_ani, idxes)
+                    val = f(hkldata.df, fc_labs, Ds, S, k_ani, idxes)
+                if not single_D and len(fc_labs) > 1 and refpar in ("all", "D"):
+                    d0_v = max(float(Ds[0]), 1e-8)
+                    for j in range(1, len(fc_labs)):
+                        if not active_sec[j]:
+                            continue
+                        dj_v = max(float(Ds[j]), 1e-8)
+                        mub = float(mu_delta_ml[i_bin]) if j == len(fc_labs) - 1 else 0.0
+                        res_b = numpy.log(dj_v / d0_v) - mub
+                        val += 0.5 * 0.5 * (res_b**2)
+                        if i_bin > 0:
+                            mup = float(mu_delta_ml[i_bin - 1]) if j == len(fc_labs) - 1 else 0.0
+                            d0_p = max(float(hkldata.binned_df["ml"].loc[i_bin - 1, D_labs[0]]), 1e-8)
+                            dj_p = max(float(hkldata.binned_df["ml"].loc[i_bin - 1, D_labs[j]]), 1e-8)
+                            prev_res = numpy.log(dj_p / d0_p) - mup
+                            val += 0.5 * 8.0 * ((res_b - prev_res)**2)
+                return val
 
             def grad(x):
                 if refpar == "all":
-                    Ds = trans.D(x[:len(fc_labs)])
+                    Ds = _apply_inactive_Ds(trans.D(x[:len(fc_labs)]))
                     S = trans.S(x[-1])
                     n_par = len(fc_labs)+1
                 elif refpar == "D":
-                    Ds = trans.D(x[:len(fc_labs)])
+                    Ds = _apply_inactive_Ds(trans.D(x[:len(fc_labs)]))
                     S = hkldata.binned_df["ml"].loc[i_bin, "S"]
                     n_par = len(fc_labs)
                 else:
-                    Ds = [hkldata.binned_df["ml"].loc[i_bin, lab] for lab in D_labs]
+                    Ds = _apply_inactive_Ds([hkldata.binned_df["ml"].loc[i_bin, lab] for lab in D_labs])
                     S = trans.S(x[-1])
                     n_par = 1
                 if twin_data:
@@ -1100,8 +1248,26 @@ def refine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
                     r = calc_deriv(hkldata.df, fc_labs, Ds, S, k_ani, idxes)
                 g = numpy.zeros(n_par)
                 if refpar in ("all", "D"):
-                    g[:len(fc_labs)] = r[:len(fc_labs)]
-                    g[:len(fc_labs)] *= trans.D_deriv(x[:len(fc_labs)])
+                    r_d = numpy.array(r[:len(fc_labs)], dtype=float, copy=True)
+                    if not single_D and len(fc_labs) > 1:
+                        d0_v = max(float(Ds[0]), 1e-8)
+                        for j in range(1, len(fc_labs)):
+                            if not active_sec[j]:
+                                r_d[j] = 0.0
+                                continue
+                            dj_v = max(float(Ds[j]), 1e-8)
+                            mub = float(mu_delta_ml[i_bin]) if j == len(fc_labs) - 1 else 0.0
+                            res_b = numpy.log(dj_v / d0_v) - mub
+                            g_del = 0.5 * res_b
+                            if i_bin > 0:
+                                mup = float(mu_delta_ml[i_bin - 1]) if j == len(fc_labs) - 1 else 0.0
+                                d0_p = max(float(hkldata.binned_df["ml"].loc[i_bin - 1, D_labs[0]]), 1e-8)
+                                dj_p = max(float(hkldata.binned_df["ml"].loc[i_bin - 1, D_labs[j]]), 1e-8)
+                                prev_res = numpy.log(dj_p / d0_p) - mup
+                                g_del += 8.0 * (res_b - prev_res)
+                            r_d[0] -= g_del / d0_v
+                            r_d[j] += g_del / dj_v
+                    g[:len(fc_labs)] = r_d * trans.D_deriv(x[:len(fc_labs)])
                     if single_D:
                         g[:len(fc_labs)] = g[:len(fc_labs)].sum()
                 if refpar in ("all", "S"):
@@ -1175,15 +1341,16 @@ def refine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
                     else:
                         #print(mli_shift_D(hkldata.df, fc_labs, trans.D(x0), hkldata.binned_df["ml"].S[i_bin], k_ani, idxes))
                         res = scipy.optimize.minimize(fun=target, x0=x0, jac=grad,
-                                                      bounds=((-5 if D_trans else 1e-5, None),)*len(x0))
+                                                      bounds=((-6 if D_trans else 1e-4, None),)*len(x0))
                         nfev_total += res.nfev
                         #print(i_bin, "mini cycle", ids, refpar)
                         #print(res)
+                        res_Ds = _apply_inactive_Ds(trans.D(res.x))
                         for i, lab in enumerate(D_labs):
-                            hkldata.binned_df["ml"].loc[i_bin, lab] = trans.D(res.x[i])
+                            hkldata.binned_df["ml"].loc[i_bin, lab] = res_Ds[i]
                             vals_now.append(hkldata.binned_df["ml"].loc[i_bin, lab])
                         if twin_data:
-                            twin_data.ml_scale[i_bin, :] = trans.D(res.x)
+                            twin_data.ml_scale[i_bin, :] = res_Ds
                     refpar = "S"
                     if 1:
                         for cyc_s in range(1):
@@ -1374,7 +1541,7 @@ def refine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
 
 def determine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
                         D_trans=None, S_trans=None, use_in_est="all", use_in_target="all",
-                        n_cycle=1, smoothing="gauss", twin_data=None, single_D=True):
+                        n_cycle=1, smoothing="gauss", twin_data=None, single_D=False):
     assert use_in_est in ("all", "work", "test")
     assert use_in_target in ("all", "work", "test")
     assert smoothing in (None, "gauss")
@@ -1382,7 +1549,7 @@ def determine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
     logger.writeln(f"{' (twin)' if twin_data else ''}")
     centric_and_selections = hkldata.centric_and_selections["ml"]
 
-    if not set(D_labs + ["S"]).issubset(hkldata.binned_df["ml"]):
+    if use_int or not set(D_labs + ["S"]).issubset(hkldata.binned_df["ml"]):
         initialize_ml_params(hkldata, use_int, D_labs, b_aniso, use_in_est, twin_data=twin_data)
         for dlab, fclab in zip(D_labs, fc_labs):
             hkldata.binned_df["ml"]["Mn(|{}*{}|)".format(dlab, fclab)] = numpy.nan
@@ -1399,12 +1566,13 @@ def determine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
         k_ani = hkldata.debye_waller_factors(b_cart=b_aniso)
         i_sigi = numpy.empty((2, len(hkldata.df.index)))
         i_sigi[:] = numpy.nan
+        s2_bin_ml = list((0.5 / hkldata.binned_df["ml"][["d_min", "d_max"]]**2).sum(axis=1).to_numpy())
         if twin_data:
             kani2_inv = 1 / k_ani**2
             i_sigi[0, idxes] = (hkldata.df.I.to_numpy() * kani2_inv)[idxes]
             i_sigi[1, idxes] = (hkldata.df.SIGI.to_numpy() * kani2_inv)[idxes]
             #twin_data.debug_open("twin_debug.json")
-            twin_data.ll_refine_D_S(i_sigi[0,:], i_sigi[1,:], 20, single_D)
+            twin_data.ll_refine_D_S(i_sigi[0,:], i_sigi[1,:], 20, single_D, s2_bin_ml)
             #twin_data.debug_close()
             dfc = numpy.abs(twin_data.f_calc) * twin_data.ml_scale_array()
             for i_bin, idxes in hkldata.binned("ml"):
@@ -1422,7 +1590,7 @@ def determine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
                                       hkldata.binned_df["ml"].loc[:, "S"].to_numpy(), hkldata.df[fc_labs].to_numpy(),
                                       hkldata.binned_df["ml"].loc[:, D_labs].to_numpy(), hkldata.df.centric.to_numpy()+1,
                                       hkldata.df.epsilon.to_numpy(), w,
-                                      hkldata.df.bin_ml.to_numpy(), 20, single_D)
+                                      hkldata.df.bin_ml.to_numpy(), 25, single_D, s2_bin_ml)
             for i_bin, idxes in hkldata.binned("ml"):
                 hkldata.binned_df["ml"].loc[i_bin, D_labs] = DS[i_bin, :-1]
                 hkldata.binned_df["ml"].loc[i_bin, "S"] = DS[i_bin, -1]
@@ -1434,8 +1602,7 @@ def determine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
                                    D_trans, S_trans, use_in_est, n_cycle, twin_data,
                                    single_D=single_D)
 
-    if "S0" in hkldata.binned_df["ml"]:
-        hkldata.binned_df["ml"]["S"] = hkldata.binned_df["ml"][["S", "S0"]].min(axis=1)
+    _clamp_S_with_S0(hkldata, b_aniso)
     
     smooth_params(hkldata, D_labs, smoothing)
     if twin_data:

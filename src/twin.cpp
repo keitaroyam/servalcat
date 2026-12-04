@@ -1137,10 +1137,27 @@ void add_twin(nb::module_& m) {
       }
       return nb::make_tuple(ret1, ret2);
     })
-    .def("ll_refine_D_S", [](TwinData &self, np_array<const double> Io, np_array<const double> sigIo, int max_cyc, bool single_D) {
+    .def("ll_refine_D_S", [](TwinData &self, np_array<const double> Io, np_array<const double> sigIo,
+                             int max_cyc, bool single_D, const std::vector<double>& s2_bin) {
       auto Io_ = Io.view();
       auto sigIo_ = sigIo.view();
       const size_t n_bins = self.mlparams.size() / (self.n_models + 1);
+      std::vector<bool> active_sec(self.n_models, true);
+      if (!single_D && self.n_models > 1) {
+        for (size_t j = 1; j < self.n_models; ++j) {
+          double max_fj = 0.0;
+          for (size_t ia = 0; ia < self.asu.size(); ++ia) {
+            const double af = std::abs(self.f_calc(ia, j));
+            if (std::isfinite(af) && af > max_fj) max_fj = af;
+          }
+          active_sec[j] = (max_fj > 1e-9);
+        }
+      }
+      std::vector<double> mu_delta(n_bins, 0.0);
+      if (s2_bin.size() == n_bins) {
+        for (size_t b = 0; b < n_bins; ++b)
+          mu_delta[b] = -0.25 * 45.0 * std::max(0.0, s2_bin[b] - 0.09);
+      }
       // calc f and derivatives
       auto calc_f_ders = [&](int i_bin, int par, bool ll_only) {
         double ll = 0;
@@ -1253,24 +1270,46 @@ void add_twin(nb::module_& m) {
       };
       auto set_par = [&](int i_bin, int par, const auto &val, bool use_exp) {
         if (par <= 0)
-          for (size_t j = 0; j < self.n_models; ++j)
-            self.ml_scale(i_bin, j) = std::max(1e-4, use_exp ? std::exp(val(j)) : val(j));
+          for (size_t j = 0; j < self.n_models; ++j) {
+            if (!single_D && j >= 1 && !active_sec[j])
+              self.ml_scale(i_bin, j) = 1.0;
+            else
+              self.ml_scale(i_bin, j) = std::min(10.0, std::max(1e-4, use_exp ? std::exp(val(j)) : val(j)));
+          }
         if (par != 0)
           self.ml_sigma(i_bin) = std::max(1e-1, use_exp ? std::exp(val(val.size()-1)) : val(val.size()-1));
       };
-      for (int i_bin = 0; i_bin < n_bins; ++i_bin) {
+      auto eval_twin_reg = [&](int i_bin, const Eigen::VectorXd& p_log) {
+        if (single_D || self.n_models <= 1) return 0.0;
+        double reg = 0.0;
+        for (size_t j = 1; j < self.n_models; ++j) {
+          if (!active_sec[j]) continue;
+          const double mub = (j == self.n_models - 1) ? mu_delta[i_bin] : 0.0;
+          const double res_b = (p_log(j) - p_log(0)) - mub;
+          reg += 0.5 * 0.5 * sq(res_b);
+          if (i_bin > 0) {
+            const double mup = (j == self.n_models - 1) ? mu_delta[i_bin - 1] : 0.0;
+            const double prev_res = std::log(std::max(1e-4, self.ml_scale(i_bin - 1, j)) /
+                                             std::max(1e-4, self.ml_scale(i_bin - 1, 0))) - mup;
+            reg += 0.5 * 8.0 * sq(res_b - prev_res);
+          }
+        }
+        return reg;
+      };
+      for (size_t i_bin = 0; i_bin < n_bins; ++i_bin) {
         for (int cyc = 0; cyc < max_cyc; ++cyc) {
-          //bool no_shift[2] = {false, false};
           bool no_shift = false;
-          {//for (int par = 0; par < 2; ++par) { // par = 0: refine D, par = 1: refine S
+          {
             const int par = -1;
-            const bool use_exp = true; //par == 1;
+            const bool use_exp = true;
             if (par < 0 || par == 1) {
-              // printf("debug: sigma %f to %f\n", self.ml_sigma(i_bin), find_sigma(i_bin));
               const double tmp = find_sigma(i_bin);
-              if (std::isfinite(tmp))
+              if (std::isfinite(tmp) && tmp > 0)
                 self.ml_sigma(i_bin) = tmp;
             }
+            for (size_t j = 1; j < self.n_models; ++j)
+              if (!single_D && !active_sec[j])
+                self.ml_scale(i_bin, j) = 1.0;
             auto f0_ders = calc_f_ders(i_bin, par, false);
             const Eigen::VectorXd pval = get_par(i_bin, par, use_exp);
 
@@ -1279,15 +1318,41 @@ void add_twin(nb::module_& m) {
               f0_ders.second.first = f0_ders.second.first.array() * pval.array().exp();
               for (int i = 0; i < pval.size(); ++i)
                 for (int j = 0; j < pval.size(); ++j)
-                  if (i == j)
-                    f0_ders.second.second(i,j) = f0_ders.second.second(i,j) * sq(std::exp(pval(i))) + f0_ders.second.first(i);
-                  else
-                    f0_ders.second.second(i,j) *= std::exp(pval(i) + pval(j));
+                  f0_ders.second.second(i,j) *= std::exp(pval(i) + pval(j));
+              f0_ders.first += eval_twin_reg(i_bin, pval);
+              if (!single_D && self.n_models > 1) {
+                for (size_t j = 1; j < self.n_models; ++j) {
+                  if (!active_sec[j]) {
+                    f0_ders.second.first(j) = 0.0;
+                    f0_ders.second.second(j, j) += 1.0;
+                    continue;
+                  }
+                  const double mub = (j == self.n_models - 1) ? mu_delta[i_bin] : 0.0;
+                  const double res_b = (pval(j) - pval(0)) - mub;
+                  double g_del = 0.5 * res_b;
+                  double h_del = 0.5;
+                  if (i_bin > 0) {
+                    const double mup = (j == self.n_models - 1) ? mu_delta[i_bin - 1] : 0.0;
+                    const double prev_res = std::log(std::max(1e-4, self.ml_scale(i_bin - 1, j)) /
+                                                     std::max(1e-4, self.ml_scale(i_bin - 1, 0))) - mup;
+                    g_del += 8.0 * (res_b - prev_res);
+                    h_del += 8.0;
+                  }
+                  f0_ders.second.first(0) -= g_del;
+                  f0_ders.second.first(j) += g_del;
+                  f0_ders.second.second(0, 0) += h_del;
+                  f0_ders.second.second(j, j) += h_del;
+                  f0_ders.second.second(0, j) -= h_del;
+                  f0_ders.second.second(j, 0) -= h_del;
+                }
+              }
+              for (int i = 0; i < pval.size(); ++i)
+                f0_ders.second.second(i, i) += 1e-5;
             }
             if (par == 1)
               shift(0) = -f0_ders.second.first(0) / f0_ders.second.second(0,0);
             else if (single_D) {
-              if (par == 0) // only D
+              if (par == 0)
                 shift(0) = -f0_ders.second.first.sum() / f0_ders.second.second.sum();
               else {
                 Eigen::Vector2d red_g;
@@ -1302,50 +1367,33 @@ void add_twin(nb::module_& m) {
                 shift.head(self.n_models).setConstant(red_shift(0));
                 shift(self.n_models) = red_shift(1);
               }
-            } else
+            } else {
               shift = -SymMatEig(f0_ders.second.second).inv() * f0_ders.second.first;
-            //std::cout << "shift " << shift;
-            if (use_exp)
-              shift = shift.cwiseMin(5).cwiseMax(-5); // cap shift
-            if (0 && cyc == 0) { // debug
-              std::ofstream ofs("debug_" + std::to_string(i_bin) + "_" + std::to_string(par) + ".csv");
-              ofs << "dx,ll\n";
-              ofs << "0," << f0_ders.first << "\n";
-              for (int j = 1; j < 21; ++j) {
-                set_par(i_bin, par, pval + shift * j / 10., use_exp);
-                auto tmp = calc_f_ders(i_bin, par, true);
-                ofs << j / 10. << "," << tmp.first << "\n";
-              }
+              for (size_t j = 1; j < self.n_models; ++j)
+                if (!active_sec[j]) shift(j) = 0.0;
             }
+            if (use_exp)
+              shift = shift.cwiseMin(2.0).cwiseMax(-2.0);
             for (int i = 0; i < 6; ++i) {
-              // printf("bin %d cyc %d par %d ", i_bin, cyc, par);
-              // if (par <= 0) {
-              //   printf("D ");
-              //   for (size_t j = 0; j < self.n_models; ++j)
-              //     printf("%f%+f ", self.ml_scale(i_bin, j), shift(j));
-              // }
-              // if (par < 0 || par == 1) {
-              //   printf("S %f%+f ", self.ml_sigma(i_bin), shift(pval.size()-1));
-              // }
               set_par(i_bin, par, pval + shift, use_exp);
-              const double f1 = calc_f_ders(i_bin, par, true).first;
-              // printf("ll %f\n", f1 - f0_ders.first);
-              if (f1 < f0_ders.first)
+              const Eigen::VectorXd p_try = get_par(i_bin, par, use_exp);
+              const double f1 = calc_f_ders(i_bin, par, true).first + eval_twin_reg(i_bin, p_try);
+              if (f1 <= f0_ders.first + 1e-9 * (std::abs(f0_ders.first) + 1.0))
                 break;
               shift /= 2;
-              if (shift.array().abs().maxCoeff() < (use_exp ? 1e-2 : 1e-4)) { // arbitrary
-                //no_shift[par] = true;
+              if (shift.array().abs().maxCoeff() < (use_exp ? 1e-3 : 1e-4)) {
+                set_par(i_bin, par, pval, use_exp);
                 no_shift = true;
                 break;
               }
             }
           }
-          //if (no_shift[0] && no_shift[1])
           if (no_shift)
             break;
         }
       }
-    })
+    }, nb::arg("Io"), nb::arg("sigIo"), nb::arg("max_cyc"), nb::arg("single_D"),
+       nb::arg("s2_bin") = std::vector<double>{})
     // helper function for least-square scaling
     // n_models should include mask, but last f_falc is ignored
     // 0: F_calc = sqrt(sum(alpha * |Fc,0 + Fc,1 * k_sol * exp(-B_sol s^2/4) |^2))
