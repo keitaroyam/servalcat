@@ -157,6 +157,8 @@ class LL_Xtal:
             o_labs = self.hkldata.df.columns.intersection(["FP", "SIGFP",
                                                            "F(+)","SIGF(+)", "F(-)", "SIGF(-)"])
             self.hkldata.df[o_labs] /= self.scaling.k_overall
+            if not self.is_int and "S0" in self.hkldata.binned_df["ml"]:
+                self.hkldata.binned_df["ml"]["S0"] /= self.scaling.k_overall**2
 
         if self.twin_data:
             self.twin_data.f_calc[:] *= self.twin_data.debye_waller_factors(b_iso=self.scaling.b_iso)[:,None]
@@ -165,15 +167,16 @@ class LL_Xtal:
             self.hkldata.df["FC"] = self.hkldata.df[self.fc_labs].sum(axis=1)
 
         if self.is_int:
-            if "S0" not in self.hkldata.binned_df["ml"]: # first cycle
-                fw.determine_initial_Sigma(self.hkldata, self.b_aniso)
-                fw.optimize_Sigma(self.hkldata, self.b_aniso)
-                fw.french_wilson(self.hkldata, self.b_aniso, labout=["FP", "SIGFP"])
-            else:
+            first_cycle = "S0" not in self.hkldata.binned_df["ml"]
+            fw.determine_initial_Sigma(self.hkldata, self.b_aniso)
+            fw.optimize_Sigma(self.hkldata, self.b_aniso)
+            if first_cycle:
                 # do not update F every cycle (for now), to avoid complication in R stats
-                fw.optimize_Sigma(self.hkldata, self.b_aniso)
+                fw.french_wilson(self.hkldata, self.b_aniso, labout=["FP", "SIGFP"])
             
         # for next cycle
+        if self.use_solvent:
+            self.scaling.b_sol = float(numpy.clip(self.scaling.b_sol + self.scaling.b_iso, *self.scaling.B_sol_lim))
         self.scaling.k_overall = 1.
         self.scaling.b_iso = 0.
     # _overall_scale()
@@ -267,18 +270,17 @@ class LL_Xtal:
                 S = self.hkldata.df["S"].to_numpy()[idxes]
                 Fc = (Ds * Fcs).sum(axis=1)
                 expip = numpy.exp(1j * numpy.angle(Fc))
-                g = integr.ll_int_der_fc(self.hkldata.df.I.to_numpy()[idxes],
-                                         self.hkldata.df.SIGI.to_numpy()[idxes],
-                                         k_ani[idxes],
-                                         self.hkldata.df["S"].to_numpy()[idxes],
-                                         numpy.abs(Fc),
-                                         self.hkldata.df.centric.to_numpy()[idxes]+1,
-                                         self.hkldata.df.epsilon.to_numpy()[idxes])
+                io_arr = self.hkldata.df.I.to_numpy()[idxes]
+                sigio_arr = self.hkldata.df.SIGI.to_numpy()[idxes]
+                kani_arr = numpy.asarray(k_ani)[idxes]
+                fc_abs_arr = numpy.abs(Fc)
+                c_arr = self.hkldata.df.centric.to_numpy()[idxes] + 1
+                eps_arr = self.hkldata.df.epsilon.to_numpy()[idxes]
+                g, d2 = integr.ll_int_der12_fc(io_arr, sigio_arr, kani_arr, S, fc_abs_arr,
+                                               c_arr, eps_arr)
                 g *= Ds[:,0]
                 dll_dab[idxes] = g * expip
-                #d2ll_dab2[idxes] = (2-c)**2 / S / epsilon * Ds[0]**2 # approximation
-                #d2ll_dab2[idxes] = ((2-c) / S / epsilon + ((2-c) * r / k_ani[cidxes] / epsilon / S)**2) * Ds[0]**2
-                d2ll_dab2[idxes] =  g**2
+                d2ll_dab2[idxes] = d2 * Ds[:,0]**2
             else:
                 for i_bin, _ in self.hkldata.binned("ml"):
                     for c, work, test in centric_and_selections[i_bin]:

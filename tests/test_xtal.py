@@ -107,6 +107,45 @@ class XtalTests(unittest.TestCase):
         self.assertTrue(numpy.all(numpy.isfinite(s)) and numpy.all(s > 0))
         self.assertLess(d1[-1], d0[-1])
 
+    def test_int_expected_der2_pade(self):
+        from servalcat import ext
+        integr = ext.IntensityIntegrator()
+        pts_h, wts_h = numpy.polynomial.hermite.hermgauss(20)
+        zn = numpy.sqrt(2.0) * pts_h
+        wn = wts_h / numpy.sqrt(numpy.pi)
+
+        for c in (1, 2):
+            for x in (0.0, 0.02, 0.5, 5.0):
+                for tau in (0.1, 1.5, 10.0):
+                    fc = numpy.sqrt(x)
+                    g0, d2_pade = integr.ll_int_der12_fc(
+                        numpy.array([1.0, -1.0]), numpy.array([tau, tau]),
+                        numpy.array([1.0, 1.0]), numpy.array([1.0, 1.0]),
+                        numpy.array([fc, fc]), numpy.array([c, c], dtype=numpy.int32),
+                        numpy.array([1, 1], dtype=numpy.int32))
+                    self.assertTrue(numpy.all(d2_pade >= 0.0))
+                    self.assertAlmostEqual(d2_pade[0], d2_pade[1], places=12)
+                    if x == 0.0:
+                        self.assertEqual(d2_pade[0], 0.0)
+                        continue
+                    if c == 1:
+                        U1, U2, ZN = numpy.meshgrid(zn, zn, zn, indexing="ij")
+                        W = (wn[:, None, None] * wn[None, :, None] * wn[None, None, :]).ravel()
+                        F2 = (fc + U1.ravel() * numpy.sqrt(0.5))**2 + (U2.ravel() * numpy.sqrt(0.5))**2
+                        Io = F2 + tau * ZN.ravel()
+                    else:
+                        U1, ZN = numpy.meshgrid(zn, zn, indexing="ij")
+                        W = (wn[:, None] * wn[None, :]).ravel()
+                        F2 = (fc + U1.ravel())**2
+                        Io = F2 + tau * ZN.ravel()
+                    n = len(Io)
+                    g, _ = integr.ll_int_der12_fc(
+                        Io, numpy.full(n, tau), numpy.ones(n), numpy.ones(n),
+                        numpy.full(n, fc), numpy.full(n, c, dtype=numpy.int32),
+                        numpy.ones(n, dtype=numpy.int32))
+                    eg2 = float(numpy.sum(W * (g**2)))
+                    self.assertAlmostEqual(d2_pade[0], eg2, delta=0.045 * eg2)
+
     def test_fw(self):
         mtzin = os.path.join(root, "5e5z", "5e5z.mtz.gz")
         args = french_wilson.parse_args(["--hklin", mtzin, "--labin", "I,SIGI"])

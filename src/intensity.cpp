@@ -466,6 +466,100 @@ struct IntensityIntegrator {
     return ret;
   }
 
+  static double ll_expected_der2_fc_pade(double Fc_abs, double Seps, double k_ani, double sigIo, int c) {
+    if (!(Fc_abs > 0.0) || !(Seps > 0.0) || !(k_ani > 0.0))
+      return 0.0;
+    double base = 0.0;
+    double tau = 0.0;
+    if (k_ani >= 1.0) {
+      const double sig_iso = sigIo / sq(k_ani);
+      const double denom = c * Seps * (2.0 * sq(Fc_abs) + Seps) + sq(sig_iso);
+      if (denom > 0.0)
+        base = 4.0 * sq(Fc_abs) / denom;
+      if (!std::isfinite(base))
+        base = 2.0 / (c * Seps);
+      tau = sig_iso / Seps;
+    } else {
+      const double kani2 = sq(k_ani);
+      const double fc_k = k_ani * Fc_abs;
+      const double seps_k2 = kani2 * Seps;
+      const double denom = c * seps_k2 * (2.0 * sq(fc_k) + seps_k2) + sq(sigIo);
+      if (denom > 0.0)
+        base = 4.0 * sq(kani2 * Fc_abs) / denom;
+      tau = seps_k2 > 0.0 ? (sigIo / seps_k2) : INFINITY;
+    }
+    if (base <= 0.0)
+      return 0.0;
+
+    const double x = sq(Fc_abs) / Seps;
+    double corr = 0.0;
+    if (x < 1e8 && tau < 1e4) {
+      const double s = sq(tau);
+      const double t3 = s * tau;
+      const double t5 = s * t3;
+      if (c == 1) {
+        constexpr double b1 = 0.022924, b2 = 0.322610, a1 = 0.25 * b2;
+        constexpr double d1 = 0.382795, d2 = 0.138398, a2 = 2.0 * d2;
+        constexpr double e1 = 8.633879;
+        corr = (a1 * x + a2 * t3) / (1.0 + b1 * x + b2 * sq(x) + d1 * t3 + d2 * t5 + e1 * x * s);
+      } else {
+        constexpr double b2 = 0.242666, a1 = 0.50 * b2;
+        constexpr double d1 = 0.080784, d2 = 0.015995, a2 = 8.0 * d2;
+        constexpr double e1 = 2.984594;
+        corr = (a1 * x + a2 * t3) / (1.0 + b2 * sq(x) + d1 * t3 + d2 * t5 + e1 * x * s);
+      }
+    }
+    return base * (1.0 + corr);
+  }
+
+  nb::tuple
+  ll_int_der12_fc_py(np_array<const double> Io, np_array<const double> sigIo, np_array<const double> k_ani,
+                     np_array<const double> S, np_array<const double> Fc_abs,
+                     np_array<const int> c, np_array<const int> eps) const {
+    auto Io_ = Io.view();
+    auto sigIo_ = sigIo.view();
+    auto k_ani_ = k_ani.view();
+    auto S_ = S.view();
+    auto Fc_abs_ = Fc_abs.view();
+    auto c_ = c.view();
+    auto eps_ = eps.view();
+    const size_t len = Io_.shape(0);
+    if (len != sigIo_.shape(0) || len != k_ani_.shape(0) || len != S_.shape(0) || len != Fc_abs_.shape(0) || len != c_.shape(0)
+        || len != eps_.shape(0))
+      throw std::runtime_error("ll_int_der12_fc: shape mismatch");
+
+    auto ret1 = make_numpy_array<double>({len});
+    auto ret2 = make_numpy_array<double>({len});
+    double* ptr1 = ret1.data();
+    double* ptr2 = ret2.data();
+    for (size_t i = 0; i < len; ++i) {
+      if (std::isnan(Io_(i)) || S_(i) <= 0) {
+        ptr1[i] = NAN;
+        ptr2[i] = NAN;
+        continue;
+      }
+      const double Seps = S_(i) * eps_(i);
+      const double k_ani_i = k_ani_(i);
+      const double sigIo_i = sigIo_(i);
+      const double Fc_i = Fc_abs_(i);
+      const int c_i = c_(i);
+      const double to = Io_(i) / sigIo_i - sigIo_i / c_i / sq(k_ani_i) / Seps;
+      const double sqrt_sigIo = std::sqrt(sigIo_i);
+      const double tf = k_ani_i * Fc_i / sqrt_sigIo;
+      const double sig1 = sq(k_ani_i) * Seps / sigIo_i;
+      if (sig1 < 0)
+        printf("ERROR2: negative sig1= %f k_ani= %f S= %f eps= %d sigIo= %f\n", sig1, k_ani_i, S_(i), eps_(i), sigIo_i);
+      const double k_den = c_i == 1 ? 0. : -0.5;
+      const double det = std::sqrt(0.5 * x_plus_sqrt_xsq_plus_y(to, 2 * (2 * k_den + 1)));
+      const bool use_exp2 = det < exp2_threshold;
+      const double root_den = find_root(k_den, to, tf, sig1, c_i, det, false, use_exp2);
+      const double j_ratio_2 = integ_j_ratio(k_den + 0.5, k_den, true, to, tf, sig1, c_i, root_den, use_exp2, h, N, ewmax) * sqrt_sigIo / k_ani_i;
+      ptr1[i] = (3 - c_i) * (Fc_i - j_ratio_2) / Seps;
+      ptr2[i] = ll_expected_der2_fc_pade(Fc_i, Seps, k_ani_i, sigIo_i, c_i);
+    }
+    return nb::make_tuple(ret1, ret2);
+  }
+
 // For French-Wilson
   template<bool for_S>
   nb::ndarray<nb::numpy, double>
@@ -995,6 +1089,7 @@ void add_intensity(nb::module_& m) {
     .def("ll_int_der1_ani", &IntensityIntegrator::ll_int_der1_params_py<false>)
     .def("find_ll_int_S_from_current_estimates", &IntensityIntegrator::find_ll_int_S_from_current_estimates_py)
     .def("ll_int_der_fc", &IntensityIntegrator::ll_int_der_fc_py)
+    .def("ll_int_der12_fc", &IntensityIntegrator::ll_int_der12_fc_py)
     .def("ll_int_fw_der1_S", &IntensityIntegrator::ll_int_fw_der1_params_py<true>)
     .def("ll_int_fw_der1_ani", &IntensityIntegrator::ll_int_fw_der1_params_py<false>)
     .def("ll_refine_D_S", &IntensityIntegrator::ll_refine_D_S_py,
