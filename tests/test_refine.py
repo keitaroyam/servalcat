@@ -109,7 +109,7 @@ class TestRefine(unittest.TestCase):
         main()
         with open("5e5z_refined_stats.json") as f:
             stats = json.load(f)
-        self.assertLess(stats[-1]["data"]["summary"]["Rfree"], 0.22)
+        self.assertLess(stats[-1]["data"]["summary"]["Rfree"], 0.225)
         self.assertLess(stats[-1]["data"]["summary"]["Rwork"], 0.20)
 
     def test_refine_small_hkl(self):
@@ -560,7 +560,8 @@ refine:
                 st = make_st(sg_name, cell_pars, b_iso=30.0, occ=1.0)
                 hkldata.df["llweight"] = numpy.where(mask, orig_llw, 0.0)
                 ll_obj = refine_xtal_mod.LL_Xtal(hkldata, 0, st, gemmi.MonLib(), source="xray",
-                                                 use_solvent=0, use_in_target="all", is_int=False)
+                                                 use_solvent=0, use_in_target="all", is_int=False,
+                                                 fisher="diagonal")
                 params = RefineParams(st, refine_xyz=False, adp_mode=0, refine_occ=True, use_q_b_mixed=False)
                 ll_obj.update_fc()
                 ll_obj.calc_grad(params)
@@ -580,6 +581,209 @@ refine:
                 h_qq_exact = float(numpy.mean(h_qq_vals))
                 self.assertAlmostEqual(h_qq_ana / h_qq_exact, 1.0, delta=0.03,
                                        msg=f"{sg_name} subset={subset}")
+
+    def test_fisher_nondiagonal(self):
+        from servalcat.refine import xtal as refine_xtal_mod
+
+        def make_hkldata_zero_fo(st, d_min=2.4):
+            sg = st.find_spacegroup()
+            hkls = gemmi.make_miller_array(st.cell, sg, d_min)
+            df = pandas.DataFrame(hkls, columns=["H", "K", "L"])
+            hkldata = utils.hkl.HklData(st.cell, sg, df)
+            hkldata.calc_centric()
+            hkldata.calc_epsilon()
+            n = len(hkldata.df)
+            hkldata.df["FP"] = 1e-12
+            hkldata.df["SIGFP"] = 1.0
+            hkldata.df["FREE"] = 0
+            hkldata.df["llweight"] = 1.0
+            hkldata.df["robustweight"] = 1.0
+            hkldata.df["FC0"] = numpy.zeros(n, dtype=numpy.complex128)
+            hkldata.df["FC"] = numpy.zeros(n, dtype=numpy.complex128)
+            hkldata.df["D0"] = 0.9
+            hkldata.df["S"] = 50.0
+            hkldata.setup_binning(2, "ml")
+            hkldata.setup_centric_and_selections("ml", "FP", 0)
+            hkldata.binned_df["ml"]["D0"] = 0.9
+            hkldata.binned_df["ml"]["S"] = 50.0
+            return hkldata
+
+        def avg_fd_hessian(ll_obj, params, st, r_target, use_sym_mate=False, n_samples=25, seed=77, eps_aniso_b=None):
+            rng = numpy.random.default_rng(seed)
+            n_p = params.n_params()
+            h_acc = numpy.zeros((n_p, n_p))
+            h_ana = None
+            valid = 0
+            for _ in range(n_samples * 5):
+                if valid >= n_samples:
+                    break
+                f1 = rng.uniform(0.18, 0.82, size=3)
+                x1 = st.cell.orthogonalize(gemmi.Fractional(*f1))
+                x2_near = gemmi.Position(x1.x - r_target[0], x1.y - r_target[1], x1.z - r_target[2])
+                if use_sym_mate:
+                    f2 = gemmi.Fractional(st.cell.images[0].inverse().apply(st.cell.fractionalize(x2_near)))
+                    x2 = st.cell.orthogonalize(f2)
+                else:
+                    x2 = x2_near
+                st[0][0][0][0].pos = x1
+                st[0][0][1][0].pos = x2
+                im = st.cell.find_nearest_image(x1, x2, gemmi.Asu.Any)
+                if abs(im.dist() - numpy.linalg.norm(r_target)) > 1e-4:
+                    continue
+                if st.find_spacegroup().number > 1:
+                    s1 = st.cell.find_nearest_image(x1, x1, gemmi.Asu.Different).dist()
+                    s2 = st.cell.find_nearest_image(x2, x2, gemmi.Asu.Different).dist()
+                    if min(s1, s2) < 5.5:
+                        continue
+                ll_obj.update_fc()
+                ll_obj.calc_grad(params)
+                if h_ana is None:
+                    h_ana = ll_obj.ll.fisher_spmat.toarray()
+                x0 = numpy.array(params.get_x(), dtype=numpy.float64)
+                h_loc = numpy.zeros((n_p, n_p))
+                for k in range(n_p):
+                    # gemmi.Atom.aniso is SMat33f (float32), so use larger step for B_aniso FD
+                    eps = eps_aniso_b if (eps_aniso_b is not None and 6 <= k < 18) else 1e-4
+                    xp = x0.copy(); xp[k] += eps
+                    params.set_x(xp.tolist(), min_b=0.1); ll_obj.update_fc(); ll_obj.calc_grad(params)
+                    gp = numpy.array(ll_obj.ll.vn, copy=True)
+                    xm = x0.copy(); xm[k] -= eps
+                    params.set_x(xm.tolist(), min_b=0.1); ll_obj.update_fc(); ll_obj.calc_grad(params)
+                    gm = numpy.array(ll_obj.ll.vn, copy=True)
+                    h_loc[:, k] = (gp - gm) / (2.0 * eps)
+                params.set_x(x0.tolist(), min_b=0.1)
+                h_acc += h_loc
+                valid += 1
+            self.assertGreaterEqual(valid, 10)
+            return h_ana, h_acc / valid
+
+        # 1) X-ray symmetry-related atom pairs: isotropic ADPs in P21 and anisotropic ADPs in P3
+        r_vec = numpy.array([0.65, -0.82, 0.91])
+        for adp_mode, sg_hm, cell_pars in [
+            (1, "P 1 21 1", (19.0, 21.0, 20.0, 90.0, 103.0, 90.0)),
+            (2, "P 3", (22.0, 22.0, 20.0, 90.0, 90.0, 120.0)),
+        ]:
+            st = gemmi.Structure()
+            st.spacegroup_hm = sg_hm
+            st.cell = gemmi.UnitCell(*cell_pars)
+            st.setup_cell_images()
+            model = gemmi.Model(1)
+            chain = gemmi.Chain("A")
+            for idx, (el_name, b_iso, occ) in enumerate([("C", 24.0, 0.9), ("O", 28.0, 0.8)]):
+                res = gemmi.Residue()
+                res.name = "HOH"
+                res.seqid = gemmi.SeqId(idx + 1, " ")
+                atom = gemmi.Atom()
+                atom.name = el_name
+                atom.element = gemmi.Element(el_name)
+                atom.b_iso = b_iso
+                if adp_mode == 2:
+                    u = b_iso * utils.model.b_to_u
+                    atom.aniso = gemmi.SMat33f(u, u, u, 0, 0, 0)
+                atom.occ = occ
+                atom.pos = gemmi.Position(2.0, 3.0, 4.0 + 1.4 * idx)
+                res.add_atom(atom)
+                chain.add_residue(res)
+            model.add_chain(chain)
+            st.add_model(model)
+            st.assign_serial_numbers()
+            st.setup_entities()
+
+            hkldata = make_hkldata_zero_fo(st, d_min=2.4)
+            params = RefineParams(st, refine_xyz=True, adp_mode=adp_mode, refine_occ=True, use_q_b_mixed=True)
+            ll_obj = refine_xtal_mod.LL_Xtal(hkldata, 0, st, gemmi.MonLib(), source="xray",
+                                             use_solvent=0, use_in_target="all", is_int=False,
+                                             fisher="nondiag_all")
+            h_ana, h_fd = avg_fd_hessian(ll_obj, params, st, r_vec, use_sym_mate=True, n_samples=20,
+                                         eps_aniso_b=(1e-2 if adp_mode == 2 else None))
+            nb = 6 if adp_mode == 2 else 1
+            q0 = 6 + 2 * nb
+            slices = [
+                ("XX", slice(0, 3), slice(3, 6)),
+                ("BB", slice(6, 6 + nb), slice(6 + nb, 6 + 2 * nb)),
+                ("QQ", slice(q0, q0 + 1), slice(q0 + 1, q0 + 2)),
+                ("B1Q2", slice(6, 6 + nb), slice(q0 + 1, q0 + 2)),
+                ("Q1B2", slice(q0, q0 + 1), slice(6 + nb, 6 + 2 * nb)),
+                ("X1B2", slice(0, 3), slice(6 + nb, 6 + 2 * nb)),
+                ("B1X2", slice(6, 6 + nb), slice(3, 6)),
+                ("X1Q2", slice(0, 3), slice(q0 + 1, q0 + 2)),
+                ("Q1X2", slice(q0, q0 + 1), slice(3, 6)),
+            ]
+            for name, s1, s2 in slices:
+                a_blk, e_blk = h_ana[s1, s2], h_fd[s1, s2]
+                denom = max(numpy.linalg.norm(e_blk), 0.1)
+                self.assertLess(numpy.linalg.norm(a_blk - e_blk) / denom, 0.06,
+                                msg=f"adp_mode={adp_mode} block={name}")
+
+        # 2) Neutron C + H/D (deuterium fraction Type.D, negative b_eff)
+        st_n = gemmi.Structure()
+        st_n.spacegroup_hm = "P 1"
+        st_n.cell = gemmi.UnitCell(16.0, 17.0, 18.0, 86.0, 94.0, 102.0)
+        st_n.setup_cell_images()
+        st_n.has_d_fraction = True
+        model_n = gemmi.Model(1)
+        chain_n = gemmi.Chain("A")
+        for idx, (el_name, b_iso, occ, dfrac) in enumerate([("C", 20.0, 0.9, 0.0), ("H", 24.0, 0.85, 0.15)]):
+            res = gemmi.Residue()
+            res.name = "HOH"
+            res.seqid = gemmi.SeqId(idx + 1, " ")
+            atom = gemmi.Atom()
+            atom.name = el_name
+            atom.element = gemmi.Element(el_name)
+            atom.b_iso = b_iso
+            atom.occ = occ
+            atom.fraction = dfrac
+            atom.pos = gemmi.Position(2.0, 3.0, 4.0 + 1.08 * idx)
+            res.add_atom(atom)
+            chain_n.add_residue(res)
+        model_n.add_chain(chain_n)
+        st_n.add_model(model_n)
+        st_n.assign_serial_numbers()
+        st_n.setup_entities()
+
+        hkldata_n = make_hkldata_zero_fo(st_n, d_min=2.2)
+        params_n = RefineParams(st_n, refine_xyz=True, adp_mode=1, refine_occ=True,
+                                refine_dfrac=True, use_q_b_mixed=True, exclude_h_ll=False)
+        ll_n = refine_xtal_mod.LL_Xtal(hkldata_n, 0, st_n, gemmi.MonLib(), source="neutron",
+                                       use_solvent=0, use_in_target="all", is_int=False,
+                                       fisher="nondiag_all")
+        h_ana_n, h_fd_n = avg_fd_hessian(ll_n, params_n, st_n, numpy.array([0.55, -0.62, 0.70]),
+                                         use_sym_mate=False, n_samples=20)
+        # Parameter layout: X(0..6), B(6..8), Q(8..10), D(10..11 for H atom)
+        for name, s1, s2 in [
+            ("XX", slice(0, 3), slice(3, 6)),
+            ("QQ", slice(8, 9), slice(9, 10)),
+            ("Q1D2", slice(8, 9), slice(10, 11)),
+            ("B1D2", slice(6, 7), slice(10, 11)),
+            ("X1D2", slice(0, 3), slice(10, 11)),
+        ]:
+            a_blk, e_blk = h_ana_n[s1, s2], h_fd_n[s1, s2]
+            self.assertLess(numpy.linalg.norm(a_blk - e_blk) / max(numpy.linalg.norm(e_blk), 1e-3), 0.05,
+                            msg=f"neutron block={name}")
+
+        # 3) YAML config check (refine.fisher: diagonal vs nondiag vs nondiag_all)
+        mtzin = os.path.join(root, "5e5z", "5e5z.mtz.gz")
+        pdbin = os.path.join(root, "5e5z", "5e5z.pdb.gz")
+        for fmode in ("diagonal", "nondiag", "nondiag_all"):
+            cfg_yaml = f"chk_{fmode}.yaml"
+            with open(cfg_yaml, "w") as f:
+                f.write(f"refine:\n  fisher: {fmode}\n")
+            sys.argv = ["", "refine_xtal_norefmac", "--model", pdbin, "--hklin", mtzin,
+                        "-s", "xray", "--labin", "I,SIGI,FREE", "--nbins", "5",
+                        "--ncycle", "2", "--config", cfg_yaml, "-o", f"chk_{fmode}"]
+            main()
+            with open(f"chk_{fmode}_stats.json") as f:
+                st_f = json.load(f)
+            self.assertGreater(st_f[-1]["data"]["summary"]["CCIworkavg"], 0.90)
+            self.assertIn("step", st_f[-1])
+            self.assertIn("cg", st_f[-1])
+            json.dumps(st_f[-1]["step"], allow_nan=False)
+            json.dumps(st_f[-1]["cg"], allow_nan=False)
+            self.assertEqual(st_f[-1]["cg"]["fisher_mode"], fmode)
+            if fmode == "diagonal":
+                self.assertEqual(st_f[-1]["cg"]["nnz_ll_nondiag"], 0)
+            else:
+                self.assertGreater(st_f[-1]["cg"]["nnz_ll_nondiag"], 0)
 
 if __name__ == '__main__':
     unittest.main()

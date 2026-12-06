@@ -1282,9 +1282,26 @@ void add_refine(nb::module_& m) {
     .def("fisher_diag_from_table_it92", &LL::fisher_diag_from_table<gemmi::IT92<double>>)
     .def("fisher_diag_from_table_n92", &LL::fisher_diag_from_table<gemmi::Neutron92<double>, true>)
     .def("fisher_diag_from_table_custom", &LL::fisher_diag_from_table<gemmi::CustomCoef<double>>)
+    .def("make_fisher_table_nondiag_it92", &LL::make_fisher_table_nondiag<gemmi::IT92<double>>,
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=2.0,
+         nb::arg("include_x_b_q")=false, nb::arg("d_max")=0.0, nb::arg("d_tol")=0.02, nb::arg("n_s")=160)
+    .def("make_fisher_table_nondiag_n92", &LL::make_fisher_table_nondiag<gemmi::Neutron92<double>, true>,
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=2.0,
+         nb::arg("include_x_b_q")=false, nb::arg("d_max")=0.0, nb::arg("d_tol")=0.02, nb::arg("n_s")=160)
+    .def("make_fisher_table_nondiag_custom", &LL::make_fisher_table_nondiag<gemmi::CustomCoef<double>>,
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=2.0,
+         nb::arg("include_x_b_q")=false, nb::arg("d_max")=0.0, nb::arg("d_tol")=0.02, nb::arg("n_s")=160)
+    .def("fisher_nondiag_from_table_it92", &LL::fisher_nondiag_from_table<gemmi::IT92<double>>,
+         nb::arg("include_x_b_q")=false)
+    .def("fisher_nondiag_from_table_n92", &LL::fisher_nondiag_from_table<gemmi::Neutron92<double>, true>,
+         nb::arg("include_x_b_q")=false)
+    .def("fisher_nondiag_from_table_custom", &LL::fisher_nondiag_from_table<gemmi::CustomCoef<double>>,
+         nb::arg("include_x_b_q")=false)
     .def("spec_correction", &LL::spec_correction,
          nb::arg("specials"), nb::arg("alpha")=1e-3, nb::arg("use_rr")=true)
     .def_prop_ro("fisher_spmat", &LL::make_spmat)
+    .def_ro("nondiag_spmat", &LL::nondiag_spmat)
+    .def_prop_ro("d_max_active", [](const LL &self) { return self.nd_tables.d_max_active; })
     .def_ro("table_bs", &LL::table_bs)
     .def_ro("pp1", &LL::pp1)
     .def_ro("bb", &LL::bb)
@@ -1315,6 +1332,23 @@ void add_refine(nb::module_& m) {
     .def_rw("toler", &CgSolve::toler)
     .def_rw("ncycle", &CgSolve::ncycle)
     .def_rw("max_gamma_cyc", &CgSolve::max_gamma_cyc)
+    .def_prop_ro("stats", [](const CgSolve &self) {
+      nb::dict d;
+      d["gamma_in"] = self.stats.gamma_in;
+      d["gamma_out"] = self.stats.gamma_out;
+      d["n_gamma_cycles"] = self.stats.n_gamma_cycles;
+      d["n_iter_total"] = self.stats.n_iter_total;
+      d["n_iter_last"] = self.stats.n_iter_last;
+      d["n_neg_curv"] = self.stats.n_neg_curv;
+      d["n_diverge"] = self.stats.n_diverge;
+      d["converged"] = self.stats.converged;
+      d["n_params"] = self.stats.n_params;
+      d["nnz_geom"] = self.stats.nnz_geom;
+      d["nnz_ll"] = self.stats.nnz_ll;
+      d["nnz_ll_nondiag"] = self.stats.nnz_ll_nondiag;
+      d["nnz_all"] = self.stats.nnz_all;
+      return d;
+    })
     ;
 
   m.def("smooth_gauss", [](np_array<const double> bin_centers, np_array<const double, 2> bin_values,

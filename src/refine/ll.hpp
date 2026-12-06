@@ -234,7 +234,44 @@ struct TableS3 {
   }
 };
 
+// Regularized spherical Bessel functions j_l(y) / y^l for l = 0..4.
+// Uses a 10-term Horner series in y^2 for |y| < 1 (error < 5e-15) and
+// stable upward recurrence for |y| >= 1.
+inline std::array<double, 5> regularized_j_bessel(double y) {
+  constexpr auto coeffs = []() {
+    std::array<std::array<double, 10>, 5> c{};
+    constexpr double dfac[5] = {1., 3., 15., 105., 945.};
+    for (int l = 0; l < 5; ++l) {
+      c[l][0] = 1. / dfac[l];
+      for (int n = 1; n < 10; ++n)
+        c[l][n] = -c[l][n - 1] / (2. * n * (2 * l + 2 * n + 1));
+    }
+    return c;
+  }();
+  std::array<double, 5> out{};
+  if (std::abs(y) < 1.) {
+    const double y2 = y * y;
+    for (int l = 0; l < 5; ++l) {
+      double val = 0.;
+      for (int n = 9; n >= 0; --n)
+        val = val * y2 + coeffs[l][n];
+      out[l] = val;
+    }
+  } else {
+    const double inv_y = 1. / y;
+    const double inv_y2 = inv_y * inv_y;
+    const double j0 = std::sin(y) * inv_y;
+    const double jt1 = (j0 - std::cos(y)) * inv_y2;
+    const double jt2 = (3. * jt1 - j0) * inv_y2;
+    const double jt3 = (5. * jt2 - jt1) * inv_y2;
+    const double jt4 = (7. * jt3 - jt2) * inv_y2;
+    out = {j0, jt1, jt2, jt3, jt4};
+  }
+  return out;
+}
+
 struct LL{
+  const gemmi::Model *model_ptr = nullptr;
   gemmi::UnitCell cell;
   const gemmi::SpaceGroup *sg;
   std::vector<gemmi::Transform> ncs;
@@ -251,8 +288,24 @@ struct LL{
   std::vector<double> vn; // first derivatives
   std::vector<double> am; // second derivative sparse matrix
 
+  struct NonDiagTables {
+    int n_d = 0;
+    int n_b = 0;
+    double d_step = 0.;
+    double b_min = 0.;
+    double b_step = 0.;
+    double d_max_active = 0.;
+    // Flat row-major (n_d x n_b) master radial tables T_{l,p}(D, B)
+    std::vector<double> T00, T02, T04, T12, T14, T24, T36, T48;
+    // Per-(B_iso1 + B_iso2) distance cutoffs indexed by floor((B1+B2)/b_cut_step)
+    double b_cut_step = 2.;
+    std::vector<double> d_cut_xx, d_cut_bb, d_cut_qq, d_cut_max;
+    void clear() { *this = NonDiagTables{}; }
+  } nd_tables;
+  Eigen::SparseMatrix<double> nondiag_spmat;
+
   LL(const gemmi::Structure &st, std::shared_ptr<RefineParams> params, bool mott_bethe, const gemmi::Addends *addends_)
-    : cell(st.cell), sg(st.find_spacegroup()), params(params), mott_bethe(mott_bethe) {
+    : model_ptr(&st.first_model()), cell(st.cell), sg(st.find_spacegroup()), params(params), mott_bethe(mott_bethe) {
     set_ncs({});
     if (addends_ != nullptr)
       addends = *addends_;
@@ -848,10 +901,755 @@ struct LL{
           add_data(pos1, pos2, apos);
       }
     spmat.setFromTriplets(data.begin(), data.end());
+    if (nondiag_spmat.rows() == spmat.rows() && nondiag_spmat.nonZeros() > 0)
+      spmat += nondiag_spmat;
     return spmat;
   }
 
+  template <typename Table>
+  std::pair<double, double> b_sf_min_max() const {
+    double b_min_sf = 0., b_max_sf = 0.;
+    for (auto atom : params->atoms) {
+      const auto &coef = Table::get(atom->element, atom->charge, atom->serial);
+      for (int i = 0; i < Table::Coef::ncoeffs; ++i) {
+        if (coef.b(i) < b_min_sf) b_min_sf = coef.b(i);
+        if (coef.b(i) > b_max_sf) b_max_sf = coef.b(i);
+      }
+    }
+    return {b_min_sf, b_max_sf};
+  }
+
+  // Completeness-aware coordinate-free master radial tables T_{l,p}(D, B)
+  // for distance-dependent non-diagonal Fisher matrix elements.
+  template <typename Table, bool is_neutron=false>
+  void make_fisher_table_nondiag(const std::vector<double> &svals,
+                                 const std::vector<double> &yvals,
+                                 double b_step=2.0,
+                                 bool include_x_b_q=false,
+                                 double d_max=0.0,
+                                 double d_tol=0.02,
+                                 int n_s=160) {
+    assert(svals.size() == yvals.size());
+    nd_tables.clear();
+    nondiag_spmat.resize(params->n_params(), params->n_params());
+    nondiag_spmat.setZero();
+    if (!params->is_refined_any() || params->atoms.empty() || svals.empty())
+      return;
+
+    double s_min = INFINITY, s_max = 0.;
+    size_t n_valid = 0;
+    for (size_t i = 0; i < svals.size(); ++i) {
+      const double y = yvals[i], s = svals[i];
+      if (!std::isfinite(y) || y == 0. || !(s > 0.)) continue;
+      if (s < s_min) s_min = s;
+      if (s > s_max) s_max = s;
+      ++n_valid;
+    }
+    if (n_valid == 0)
+      return;
+
+    const double fac = (sg ? sg->operations().order() : 1) * 2.0;
+    const int M = (s_max > s_min) ? std::max(16, n_s) : 1;
+    std::vector<double> s_grid(M), W_s(M, 0.);
+    if (M == 1) {
+      s_grid[0] = s_min;
+      for (size_t i = 0; i < svals.size(); ++i)
+        if (std::isfinite(yvals[i]) && yvals[i] != 0. && svals[i] > 0.)
+          W_s[0] += fac * yvals[i];
+    } else {
+      const double ds = (s_max - s_min) / (M - 1);
+      const double inv_ds = 1. / ds;
+      for (int m = 0; m < M; ++m)
+        s_grid[m] = s_min + m * ds;
+      for (size_t i = 0; i < svals.size(); ++i) {
+        const double y = yvals[i], s = svals[i];
+        if (!std::isfinite(y) || y == 0. || !(s > 0.)) continue;
+        const double pos = std::clamp((s - s_min) * inv_ds, 0., static_cast<double>(M - 1));
+        const int m0 = std::min(static_cast<int>(pos), M - 2);
+        const double frac = pos - m0;
+        const double w = fac * y;
+        W_s[m0]     += w * (1. - frac);
+        W_s[m0 + 1] += w * frac;
+      }
+    }
+
+    const double d_min_eff = 1. / s_max;
+    const double d_max_cap = (d_max > 0.) ? d_max : std::clamp(1.8 * d_min_eff, 4.0, 6.0);
+    const int n_d = std::max(2, static_cast<int>(std::ceil(d_max_cap / 0.02)) + 1);
+    const double d_step = d_max_cap / (n_d - 1);
+
+    auto [b_min_mod, b_max_mod] = b_min_max();
+    if (!std::isfinite(b_min_mod)) b_min_mod = 0.;
+    const auto [b_sf_min, b_sf_max_v] = is_neutron ? std::make_pair(0., 0.) : b_sf_min_max<Table>();
+    const double b_tab_min = std::max(-5.0, 2.0 * (b_min_mod + b_sf_min) - 0.5);
+    const double b_tab_max = 2.0 * (b_max_mod + b_sf_max_v) + 2.0;
+    const int n_b = std::max(2, static_cast<int>(std::ceil((b_tab_max - b_tab_min) / b_step)) + 2);
+
+    nd_tables.n_d = n_d;
+    nd_tables.n_b = n_b;
+    nd_tables.d_step = d_step;
+    nd_tables.b_min = b_tab_min;
+    nd_tables.b_step = b_step;
+
+    const bool ref_x = params->is_refined(RefineParams::Type::X);
+    const bool ref_b = params->is_refined(RefineParams::Type::B);
+    const bool ref_qd = params->is_refined(RefineParams::Type::Q) || params->is_refined(RefineParams::Type::D);
+    const bool aniso = params->aniso;
+    const bool inc_bq = params->use_q_b_mixed_derivatives && ref_b && ref_qd;
+    const bool inc_xb = include_x_b_q && ref_x && ref_b;
+    const bool inc_xq = include_x_b_q && ref_x && ref_qd;
+
+    const bool need_00 = ref_qd;
+    const bool need_02 = inc_bq && !aniso;
+    const bool need_04 = ref_b;
+    const bool need_12 = ref_x || inc_xq || (inc_bq && aniso);
+    const bool need_14 = inc_xb && !aniso;
+    const bool need_24 = ref_x || (ref_b && aniso) || (inc_bq && aniso) || (inc_xb && aniso);
+    const bool need_36 = aniso && (ref_b || inc_xb);
+    const bool need_48 = aniso && ref_b;
+
+    using RowMat = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+    RowMat E0(M, n_b);
+    Eigen::VectorXd s2_vec(M);
+    for (int m = 0; m < M; ++m) {
+      const double s2 = sq(s_grid[m]);
+      s2_vec(m) = s2;
+      const double w_m = mott_bethe ? (W_s[m] / sq(s2)) : W_s[m];
+      for (int ib = 0; ib < n_b; ++ib) {
+        const double b = b_tab_min + ib * b_step;
+        E0(m, ib) = w_m * std::exp(-0.25 * b * s2);
+      }
+    }
+
+    const bool need_j0 = need_00 || need_02 || need_04;
+    const bool need_j1 = need_12 || need_14;
+    const bool need_j2 = need_24;
+    const bool need_j3 = need_36;
+    const bool need_j4 = need_48;
+    RowMat J0, J1, J2, J3, J4;
+    if (need_j0) J0.resize(n_d, M);
+    if (need_j1) J1.resize(n_d, M);
+    if (need_j2) J2.resize(n_d, M);
+    if (need_j3) J3.resize(n_d, M);
+    if (need_j4) J4.resize(n_d, M);
+
+    const double twopi = 2. * gemmi::pi();
+    for (int id = 0; id < n_d; ++id) {
+      const double D = id * d_step;
+      for (int m = 0; m < M; ++m) {
+        const auto jt = regularized_j_bessel(twopi * D * s_grid[m]);
+        if (need_j0) J0(id, m) = jt[0];
+        if (need_j1) J1(id, m) = jt[1];
+        if (need_j2) J2(id, m) = jt[2];
+        if (need_j3) J3(id, m) = jt[3];
+        if (need_j4) J4(id, m) = jt[4];
+      }
+    }
+
+    auto store_prod = [&](std::vector<double> &dst, const RowMat &J, const RowMat &E) {
+      RowMat prod = J * E;
+      dst.assign(prod.data(), prod.data() + prod.size());
+    };
+
+    if (need_00) store_prod(nd_tables.T00, J0, E0);
+    if (need_02 || need_12) {
+      RowMat E2 = s2_vec.asDiagonal() * E0;
+      if (need_02) store_prod(nd_tables.T02, J0, E2);
+      if (need_12) store_prod(nd_tables.T12, J1, E2);
+    }
+    if (need_04 || need_14 || need_24) {
+      Eigen::VectorXd s4_vec = s2_vec.array().square().matrix();
+      RowMat E4 = s4_vec.asDiagonal() * E0;
+      if (need_04) store_prod(nd_tables.T04, J0, E4);
+      if (need_14) store_prod(nd_tables.T14, J1, E4);
+      if (need_24) store_prod(nd_tables.T24, J2, E4);
+    }
+    if (need_36) {
+      Eigen::VectorXd s6_vec = (s2_vec.array().square() * s2_vec.array()).matrix();
+      RowMat E6 = s6_vec.asDiagonal() * E0;
+      store_prod(nd_tables.T36, J3, E6);
+    }
+    if (need_48) {
+      Eigen::VectorXd s8_vec = s2_vec.array().square().square().matrix();
+      RowMat E8 = s8_vec.asDiagonal() * E0;
+      store_prod(nd_tables.T48, J4, E8);
+    }
+
+    // Build table-driven per-(B_iso1 + B_iso2) distance cutoffs
+    constexpr int N = Table::Coef::ncoeffs;
+    constexpr int K_ref = is_neutron ? 1 : (N + 1);
+    std::array<double, K_ref> ga_ref{}, gb_ref{};
+    if constexpr (is_neutron) {
+      ga_ref[0] = 1.;
+      gb_ref[0] = 0.;
+    } else {
+      const gemmi::Atom *ref_atom = params->atoms.front();
+      bool found_c = false;
+      for (const auto *a : params->atoms) {
+        if (a->element == gemmi::El::C && a->charge == 0) {
+          ref_atom = a;
+          found_c = true;
+          break;
+        }
+      }
+      if (!found_c) {
+        for (const auto *a : params->atoms) {
+          if (!a->is_hydrogen() && a->charge == 0) {
+            ref_atom = a;
+            break;
+          }
+        }
+      }
+      const auto coef_ref = Table::get(ref_atom->element, ref_atom->charge, ref_atom->serial);
+      const double c_ref = coef_ref.c() + (mott_bethe ? -ref_atom->element.atomic_number() : addends.get(ref_atom->element));
+      const double sgn = mott_bethe ? -1. : 1.;
+      for (int k = 0; k < N; ++k) {
+        ga_ref[k] = sgn * coef_ref.a(k);
+        gb_ref[k] = coef_ref.b(k);
+      }
+      ga_ref[N] = sgn * c_ref;
+      gb_ref[N] = 0.;
+    }
+
+    const double b_cut_step = std::max(1.0, b_step);
+    nd_tables.b_cut_step = b_cut_step;
+    const int n_b_cut = std::max(2, static_cast<int>(std::ceil(2.0 * b_max_mod / b_cut_step)) + 2);
+    nd_tables.d_cut_xx.assign(n_b_cut, 0.);
+    nd_tables.d_cut_bb.assign(n_b_cut, 0.);
+    nd_tables.d_cut_qq.assign(n_b_cut, 0.);
+    nd_tables.d_cut_max.assign(n_b_cut, 0.);
+
+    const double twopi2 = sq(twopi);
+    auto eval_1d_b = [&](const std::vector<double> &T, int id, double b_val) {
+      const double fb = std::clamp((b_val - b_tab_min) / b_step, 0., static_cast<double>(n_b - 1));
+      const int ib0 = std::min(static_cast<int>(fb), n_b - 2);
+      const double tb = fb - ib0;
+      const size_t row = static_cast<size_t>(id) * n_b + ib0;
+      return (1. - tb) * T[row] + tb * T[row + 1];
+    };
+
+    for (int ic = 0; ic < n_b_cut; ++ic) {
+      const double b_asum = ic * b_cut_step;
+      double t12_0 = 0., t04_0 = 0., t00_0 = 0.;
+      for (int k = 0; k < K_ref; ++k) {
+        if (ga_ref[k] == 0.) continue;
+        for (int l = k; l < K_ref; ++l) {
+          if (ga_ref[l] == 0.) continue;
+          const double w_kl = (k == l) ? sq(ga_ref[k]) : (2. * ga_ref[k] * ga_ref[l]);
+          const double b_tot = b_asum + gb_ref[k] + gb_ref[l];
+          if (ref_x)  t12_0 += w_kl * eval_1d_b(nd_tables.T12, 0, b_tot);
+          if (ref_b)  t04_0 += w_kl * eval_1d_b(nd_tables.T04, 0, b_tot);
+          if (ref_qd) t00_0 += w_kl * eval_1d_b(nd_tables.T00, 0, b_tot);
+        }
+      }
+      double cut_xx = ref_x  ? 1.65 : 0.;
+      double cut_bb = ref_b  ? 1.65 : 0.;
+      double cut_qq = ref_qd ? 1.65 : 0.;
+      for (int id = 1; id < n_d; ++id) {
+        const double D = id * d_step;
+        double t12_d = 0., t24_d = 0., t04_d = 0., t00_d = 0.;
+        for (int k = 0; k < K_ref; ++k) {
+          if (ga_ref[k] == 0.) continue;
+          for (int l = k; l < K_ref; ++l) {
+            if (ga_ref[l] == 0.) continue;
+            const double w_kl = (k == l) ? sq(ga_ref[k]) : (2. * ga_ref[k] * ga_ref[l]);
+            const double b_tot = b_asum + gb_ref[k] + gb_ref[l];
+            if (ref_x) {
+              t12_d += w_kl * eval_1d_b(nd_tables.T12, id, b_tot);
+              t24_d += w_kl * eval_1d_b(nd_tables.T24, id, b_tot);
+            }
+            if (ref_b)  t04_d += w_kl * eval_1d_b(nd_tables.T04, id, b_tot);
+            if (ref_qd) t00_d += w_kl * eval_1d_b(nd_tables.T00, id, b_tot);
+          }
+        }
+        if (ref_x && std::abs(t12_0) > 1e-30) {
+          const double env_xx = std::max(std::abs(t12_d), std::abs(t12_d - twopi2 * sq(D) * t24_d)) / std::abs(t12_0);
+          if (env_xx > d_tol) cut_xx = D;
+        }
+        if (ref_b && std::abs(t04_0) > 1e-30) {
+          if (std::abs(t04_d) / std::abs(t04_0) > d_tol) cut_bb = D;
+        }
+        if (ref_qd && std::abs(t00_0) > 1e-30) {
+          if (std::abs(t00_d) / std::abs(t00_0) > d_tol) cut_qq = D;
+        }
+      }
+      nd_tables.d_cut_xx[ic] = std::min(d_max_cap, cut_xx);
+      nd_tables.d_cut_bb[ic] = std::min(d_max_cap, cut_bb);
+      nd_tables.d_cut_qq[ic] = std::min(d_max_cap, cut_qq);
+      nd_tables.d_cut_max[ic] = std::max({nd_tables.d_cut_xx[ic], nd_tables.d_cut_bb[ic], nd_tables.d_cut_qq[ic]});
+    }
+
+    double max_active = 0.;
+    for (double dc : nd_tables.d_cut_max)
+      if (dc > max_active) max_active = dc;
+    nd_tables.d_max_active = std::min(d_max_cap, max_active);
+  }
+
+  template <typename Table, bool is_neutron=false>
+  void fisher_nondiag_from_table(bool include_x_b_q=false) {
+    if (params->is_refined(RefineParams::Type::D) && !is_neutron)
+      gemmi::fail("Deuterium fraction refinement only works for neutron data.");
+    const size_t n_v = params->n_params();
+    nondiag_spmat.resize(n_v, n_v);
+    nondiag_spmat.setZero();
+    if (nd_tables.n_d < 2 || nd_tables.d_max_active <= 0. || model_ptr == nullptr)
+      return;
+
+    const size_t n_atoms = params->atoms.size();
+    constexpr int N = Table::Coef::ncoeffs;
+    constexpr int K_sf = is_neutron ? 1 : (N + 1);
+    const double d_minus_h = [&]() {
+      if constexpr (is_neutron)
+        return Table::get_(gemmi::El::D) - Table::get_(gemmi::El::H);
+      return 0.;
+    }();
+    const double b_H = [&]() {
+      if constexpr (is_neutron)
+        return Table::get_(gemmi::El::H);
+      return 0.;
+    }();
+    const double b_D = [&]() {
+      if constexpr (is_neutron)
+        return Table::get_(gemmi::El::D);
+      return 0.;
+    }();
+
+    const bool ref_x = params->is_refined(RefineParams::Type::X);
+    const bool ref_b = params->is_refined(RefineParams::Type::B);
+    const bool ref_q = params->is_refined(RefineParams::Type::Q);
+    const bool ref_d = params->is_refined(RefineParams::Type::D);
+    const bool aniso = params->aniso;
+    const bool inc_bq = params->use_q_b_mixed_derivatives && ref_b && (ref_q || ref_d);
+    const bool inc_xb = include_x_b_q && ref_x && ref_b;
+    const bool inc_xq = include_x_b_q && ref_x && (ref_q || ref_d);
+
+    struct AtomND {
+      int px = -1, pb = -1, pq = -1, pd = -1;
+      bool active = false;
+      int sf_key = -1;
+      double b_iso = 0.;
+      double q = 0.;
+      double b_eff = 0.;   // neutron only
+      double d_deriv = 0.; // neutron only: q * (b_D - b_H)
+      std::array<double, K_sf> a{}, b{};
+    };
+
+    std::vector<AtomND> ainfo(n_atoms);
+    double max_b_iso = 0.;
+    for (size_t i = 0; i < n_atoms; ++i) {
+      const gemmi::Atom &atom = *params->atoms[i];
+      auto &ai = ainfo[i];
+      if (!params->is_atom_refined(i) || params->is_atom_excluded_ll(i))
+        continue;
+      ai.px = ref_x ? params->get_pos_vec_ll(i, RefineParams::Type::X) : -1;
+      ai.pb = ref_b ? params->get_pos_vec_ll(i, RefineParams::Type::B) : -1;
+      ai.pq = ref_q ? params->get_pos_vec_ll(i, RefineParams::Type::Q) : -1;
+      ai.pd = ref_d ? params->get_pos_vec_ll(i, RefineParams::Type::D) : -1;
+      ai.active = (ai.px >= 0 || ai.pb >= 0 || ai.pq >= 0 || ai.pd >= 0);
+      if (!ai.active) continue;
+      // Use B_max (= B_iso for isotropic atoms, max eigenvalue for anisotropic atoms) so that
+      // H_diag^true - H_diag^iso(B_max) >= 0 in Loewner order, guaranteeing H_diag^true + H_nondiag(B_max) >= 0.
+      ai.b_iso = atom_min_max_b(atom).second;
+      if (ai.b_iso > max_b_iso) max_b_iso = ai.b_iso;
+      ai.q = atom.occ;
+      if constexpr (is_neutron) {
+        if (atom.is_hydrogen()) {
+          ai.b_eff = atom.fraction * b_D + (1. - atom.fraction) * b_H;
+          ai.d_deriv = atom.occ * d_minus_h;
+        } else {
+          ai.b_eff = Table::get_(atom.element);
+          ai.d_deriv = 0.;
+        }
+      } else {
+        const auto coef = Table::get(atom.element, atom.charge, atom.serial);
+        const double c = coef.c() + (mott_bethe ? -atom.element.atomic_number() : addends.get(atom.element));
+        const double sgn = mott_bethe ? -1. : 1.;
+        for (int k = 0; k < N; ++k) {
+          ai.a[k] = sgn * coef.a(k);
+          ai.b[k] = coef.b(k);
+        }
+        ai.a[N] = sgn * c;
+        ai.b[N] = 0.;
+        if constexpr (!std::is_same_v<Table, gemmi::CustomCoef<double>>)
+          ai.sf_key = (atom.element.ordinal() << 8) | static_cast<unsigned char>(atom.charge);
+      }
+    }
+
+    gemmi::NeighborSearch ns(*const_cast<gemmi::Model*>(model_ptr), cell, std::max(3.0, nd_tables.d_max_active));
+    ns.populate(true);
+
+    const auto &gcell = ns.grid.unit_cell;
+    const size_t n_im = gcell.images.size() + 1;
+    std::vector<Eigen::Matrix3d> R_mats(n_im, Eigen::Matrix3d::Identity());
+    std::vector<Eigen::Matrix<double, 6, 6>> M_R_mats;
+    if (aniso) M_R_mats.assign(n_im, Eigen::Matrix<double, 6, 6>::Identity());
+    for (size_t im = 1; im < n_im; ++im) {
+      const gemmi::Transform tr = gcell.orth.combine(gcell.images[im - 1]).combine(gcell.frac);
+      R_mats[im] = Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>>(&tr.mat.a[0][0]);
+      if (aniso) M_R_mats[im] = mat33_as66(R_mats[im]);
+    }
+
+    std::vector<Eigen::Triplet<double>> triplets;
+    triplets.reserve(n_atoms * 48);
+    auto add_entry = [&](int r, int c, double v, bool sym_pair) {
+      if (v == 0.) return;
+      triplets.emplace_back(r, c, v);
+      if (sym_pair && r != c)
+        triplets.emplace_back(c, r, v);
+    };
+    auto add_block = [&](int r0, int c0, const auto &mat, bool sym_pair) {
+      for (int a = 0; a < mat.rows(); ++a)
+        for (int b = 0; b < mat.cols(); ++b) {
+          const double v = mat(a, b);
+          if (v == 0.) continue;
+          const int ri = r0 + a, ci = c0 + b;
+          triplets.emplace_back(ri, ci, v);
+          if (sym_pair && ri != ci)
+            triplets.emplace_back(ci, ri, v);
+        }
+    };
+
+    const int n_d = nd_tables.n_d;
+    const int n_b = nd_tables.n_b;
+    const double inv_d_step = 1. / nd_tables.d_step;
+    const double b_tab_min = nd_tables.b_min;
+    const double inv_b_step = 1. / nd_tables.b_step;
+    const double b_cut_step = nd_tables.b_cut_step;
+    const int max_ic = static_cast<int>(nd_tables.d_cut_max.size()) - 1;
+    const double twopi = 2. * gemmi::pi();
+    const double twopi2 = sq(twopi);
+    const double twopi4 = sq(twopi2);
+    constexpr double special_self_cutoff_sq = sq(0.4); // matches find_special_positions (0.2 * 2)
+    constexpr int voigt_i[6] = {0, 1, 2, 0, 0, 1};
+    constexpr int voigt_j[6] = {0, 1, 2, 1, 2, 2};
+    constexpr double voigt_m[6] = {1., 1., 1., 2., 2., 2.};
+
+    for (size_t i1 = 0; i1 < n_atoms; ++i1) {
+      const auto &ai1 = ainfo[i1];
+      if (!ai1.active) continue;
+      const gemmi::Atom &a1 = *params->atoms[i1];
+      const int ic1_max = std::clamp(static_cast<int>((ai1.b_iso + max_b_iso) / b_cut_step) + 1, 0, max_ic);
+      const double r_search1 = std::min(nd_tables.d_max_active, nd_tables.d_cut_max[ic1_max]);
+      if (r_search1 <= 0.) continue;
+      const double r_search1_sq = sq(r_search1);
+
+      ns.for_each_cell(a1.pos, [&](std::vector<gemmi::NeighborSearch::Mark> &marks, const gemmi::Fractional &fr) {
+        const gemmi::Position p = ns.use_pbc ? gcell.orthogonalize(fr) : a1.pos;
+        for (const gemmi::NeighborSearch::Mark &m : marks) {
+          const double dist_sq = m.pos.dist_sq(p);
+          if (dist_sq > r_search1_sq) continue;
+          const gemmi::CRA cra2 = m.to_cra(*ns.model);
+          const size_t i2 = static_cast<size_t>(cra2.atom->serial - 1);
+          if (i2 < i1) continue;
+          const bool is_self = (i1 == i2);
+          if (is_self && (m.image_idx == 0 || dist_sq < special_self_cutoff_sq)) continue;
+          const auto &ai2 = ainfo[i2];
+          if (!ai2.active) continue;
+
+          const double D = std::sqrt(dist_sq);
+          const double b_asum = ai1.b_iso + ai2.b_iso;
+          const int ic = std::clamp(static_cast<int>(b_asum / b_cut_step), 0, max_ic);
+          if (D > nd_tables.d_cut_max[ic]) continue;
+
+          const bool do_xx = (ai1.px >= 0 && ai2.px >= 0 && D <= nd_tables.d_cut_xx[ic]);
+          const bool do_bb = (ai1.pb >= 0 && ai2.pb >= 0 && D <= nd_tables.d_cut_bb[ic]);
+          const bool do_qq = (ai1.pq >= 0 && ai2.pq >= 0 && D <= nd_tables.d_cut_qq[ic]);
+          const bool do_dd = (is_neutron && ai1.pd >= 0 && ai2.pd >= 0 && D <= nd_tables.d_cut_qq[ic]);
+          const bool do_qd = (is_neutron && ((ai1.pq >= 0 && ai2.pd >= 0) || (ai1.pd >= 0 && ai2.pq >= 0))
+                              && D <= nd_tables.d_cut_qq[ic]);
+          const double cut_bq = std::max(nd_tables.d_cut_bb[ic], nd_tables.d_cut_qq[ic]);
+          const bool do_bq = (inc_bq && D <= cut_bq &&
+                              ((ai1.pb >= 0 && (ai2.pq >= 0 || ai2.pd >= 0)) ||
+                               (ai2.pb >= 0 && (ai1.pq >= 0 || ai1.pd >= 0))));
+          const double cut_xb = std::max(nd_tables.d_cut_xx[ic], nd_tables.d_cut_bb[ic]);
+          const bool do_xb = (inc_xb && D <= cut_xb &&
+                              ((ai1.px >= 0 && ai2.pb >= 0) || (ai1.pb >= 0 && ai2.px >= 0)));
+          const double cut_xq = std::max(nd_tables.d_cut_xx[ic], nd_tables.d_cut_qq[ic]);
+          const bool do_xq = (inc_xq && D <= cut_xq &&
+                              ((ai1.px >= 0 && (ai2.pq >= 0 || ai2.pd >= 0)) ||
+                               (ai2.px >= 0 && (ai1.pq >= 0 || ai1.pd >= 0))));
+          if (!(do_xx || do_bb || do_qq || do_dd || do_qd || do_bq || do_xb || do_xq))
+            continue;
+
+          const bool u00 = do_qq || do_dd || do_qd;
+          const bool u02 = do_bq && !aniso;
+          const bool u04 = do_bb && !aniso;
+          const bool u12 = do_xx || do_xq || (do_bq && aniso);
+          const bool u14 = do_xb && !aniso;
+          const bool u24 = do_xx || (aniso && (do_bb || do_bq || do_xb));
+          const bool u36 = aniso && (do_bb || do_xb);
+          const bool u48 = aniso && do_bb;
+
+          const double fd = std::clamp(D * inv_d_step, 0., static_cast<double>(n_d - 1));
+          const int id0 = std::min(static_cast<int>(fd), n_d - 2);
+          const double td = fd - id0;
+          const size_t r_id0 = static_cast<size_t>(id0) * n_b;
+          const size_t r_id1 = static_cast<size_t>(id0 + 1) * n_b;
+
+          double t00 = 0., t02 = 0., t04 = 0., t12 = 0., t14 = 0., t24 = 0., t36 = 0., t48 = 0.;
+          auto accum_interp = [&](double w_kl, double b_tot) {
+            const double fb = std::clamp((b_tot - b_tab_min) * inv_b_step, 0., static_cast<double>(n_b - 1));
+            const int ib0 = std::min(static_cast<int>(fb), n_b - 2);
+            const double tb = fb - ib0;
+            const double w00 = w_kl * (1. - td) * (1. - tb);
+            const double w10 = w_kl * td * (1. - tb);
+            const double w01 = w_kl * (1. - td) * tb;
+            const double w11 = w_kl * td * tb;
+            const size_t idx00 = r_id0 + ib0;
+            const size_t idx10 = r_id1 + ib0;
+            auto bilerp = [&](const std::vector<double> &T) {
+              return w00 * T[idx00] + w10 * T[idx10] + w01 * T[idx00 + 1] + w11 * T[idx10 + 1];
+            };
+            if (u00) t00 += bilerp(nd_tables.T00);
+            if (u02) t02 += bilerp(nd_tables.T02);
+            if (u04) t04 += bilerp(nd_tables.T04);
+            if (u12) t12 += bilerp(nd_tables.T12);
+            if (u14) t14 += bilerp(nd_tables.T14);
+            if (u24) t24 += bilerp(nd_tables.T24);
+            if (u36) t36 += bilerp(nd_tables.T36);
+            if (u48) t48 += bilerp(nd_tables.T48);
+          };
+
+          if constexpr (is_neutron) {
+            accum_interp(1.0, b_asum);
+          } else {
+            const bool same_sf = (ai1.sf_key >= 0 && ai1.sf_key == ai2.sf_key);
+            if (same_sf) {
+              for (int k = 0; k < K_sf; ++k) {
+                if (ai1.a[k] == 0.) continue;
+                for (int l = k; l < K_sf; ++l) {
+                  if (ai2.a[l] == 0.) continue;
+                  const double w_kl = (k == l) ? sq(ai1.a[k]) : (2. * ai1.a[k] * ai2.a[l]);
+                  accum_interp(w_kl, b_asum + ai1.b[k] + ai2.b[l]);
+                }
+              }
+            } else {
+              for (int k = 0; k < K_sf; ++k) {
+                if (ai1.a[k] == 0.) continue;
+                for (int l = 0; l < K_sf; ++l) {
+                  if (ai2.a[l] == 0.) continue;
+                  accum_interp(ai1.a[k] * ai2.a[l], b_asum + ai1.b[k] + ai2.b[l]);
+                }
+              }
+            }
+          }
+
+          // Effective scalar weights (for non-neutron, scattering factors are already inside t_lp;
+          // for neutron, t_lp is raw unit-scattering so multiply by b_eff / d_deriv).
+          const double sf1 = is_neutron ? ai1.b_eff : 1.0;
+          const double sf2 = is_neutron ? ai2.b_eff : 1.0;
+          const double wx1 = ai1.q * sf1, wx2 = ai2.q * sf2;
+          const double wq1 = sf1,         wq2 = sf2;
+          const double wd1 = ai1.d_deriv, wd2 = ai2.d_deriv;
+
+          const gemmi::Position delta = p - m.pos; // exact x1 - x2_tilde
+          const Eigen::Vector3d r_vec(delta.x, delta.y, delta.z);
+          const size_t im_idx = static_cast<size_t>(m.image_idx);
+          const Eigen::Matrix3d &R_mat = R_mats[im_idx];
+
+          // 1) X - X (3x3)
+          if (do_xx) {
+            const Eigen::Matrix3d H_xx = (wx1 * wx2) * (twopi2 * t12 * Eigen::Matrix3d::Identity()
+                                                        - twopi4 * t24 * (r_vec * r_vec.transpose())) * R_mat;
+            if (is_self)
+              add_block(ai1.px, ai1.px, (0.5 * (H_xx + H_xx.transpose())).eval(), false);
+            else
+              add_block(ai1.px, ai2.px, H_xx, true);
+          }
+
+          // 2) B - B (1x1 iso or 6x6 aniso)
+          if (do_bb) {
+            if (!aniso) {
+              const double val_bb = (wx1 * wx2) * (t04 / 16.);
+              if (is_self)
+                add_entry(ai1.pb, ai1.pb, val_bb, false);
+              else
+                add_entry(ai1.pb, ai2.pb, val_bb, true);
+            } else {
+              Eigen::Matrix<double, 6, 6> H_bb0;
+              for (int a = 0; a < 6; ++a) {
+                const int i = voigt_i[a], j = voigt_j[a];
+                for (int b = a; b < 6; ++b) {
+                  const int k = voigt_i[b], l = voigt_j[b];
+                  const double d_ij = (i == j) ? 1. : 0.;
+                  const double d_kl = (k == l) ? 1. : 0.;
+                  const double d_ik = (i == k) ? 1. : 0.;
+                  const double d_jl = (j == l) ? 1. : 0.;
+                  const double d_il = (i == l) ? 1. : 0.;
+                  const double d_jk = (j == k) ? 1. : 0.;
+                  const double s0 = d_ij * d_kl + d_ik * d_jl + d_il * d_jk;
+                  const double s2 = d_ij * r_vec(k) * r_vec(l) + d_kl * r_vec(i) * r_vec(j)
+                                  + d_ik * r_vec(j) * r_vec(l) + d_il * r_vec(j) * r_vec(k)
+                                  + d_jk * r_vec(i) * r_vec(l) + d_jl * r_vec(i) * r_vec(k);
+                  const double s4 = r_vec(i) * r_vec(j) * r_vec(k) * r_vec(l);
+                  const double v = (wx1 * wx2) * (voigt_m[a] * voigt_m[b] / 16.) *
+                                   (t24 * s0 - twopi2 * t36 * s2 + twopi4 * t48 * s4);
+                  H_bb0(a, b) = v;
+                  H_bb0(b, a) = v;
+                }
+              }
+              const Eigen::Matrix<double, 6, 6> H_bb = H_bb0 * M_R_mats[im_idx];
+              if (is_self)
+                add_block(ai1.pb, ai1.pb, (0.5 * (H_bb + H_bb.transpose())).eval(), false);
+              else
+                add_block(ai1.pb, ai2.pb, H_bb, true);
+            }
+          }
+
+          // 3) Scalar {Q, D} blocks (Q-Q, D-D, Q-D)
+          if (do_qq) {
+            const double val_qq = wq1 * wq2 * t00;
+            if (is_self)
+              add_entry(ai1.pq, ai1.pq, val_qq, false);
+            else if (ai1.pq == ai2.pq)
+              add_entry(ai1.pq, ai1.pq, 2. * val_qq, false);
+            else
+              add_entry(ai1.pq, ai2.pq, val_qq, true);
+          }
+          if constexpr (is_neutron) {
+            if (do_dd) {
+              const double val_dd = wd1 * wd2 * t00;
+              if (is_self)
+                add_entry(ai1.pd, ai1.pd, val_dd, false);
+              else
+                add_entry(ai1.pd, ai2.pd, val_dd, true);
+            }
+            if (do_qd) {
+              if (is_self) {
+                if (ai1.pq >= 0 && ai1.pd >= 0)
+                  add_entry(ai1.pq, ai1.pd, wq1 * wd1 * t00, true);
+              } else {
+                if (ai1.pq >= 0 && ai2.pd >= 0)
+                  add_entry(ai1.pq, ai2.pd, wq1 * wd2 * t00, true);
+                if (ai1.pd >= 0 && ai2.pq >= 0)
+                  add_entry(ai1.pd, ai2.pq, wd1 * wq2 * t00, true);
+              }
+            }
+          }
+
+          // 4) B - {Q, D} (1x1 iso or 6x1 aniso)
+          if (do_bq) {
+            auto add_b_scalar = [&](int pb1, double wb1, int ps2, double ws2,
+                                    int ps1, double ws1, int pb2, double wb2) {
+              if (!aniso) {
+                if (is_self) {
+                  if (pb1 >= 0 && ps2 >= 0)
+                    add_entry(pb1, ps2, wb1 * ws2 * (-0.25 * t02), true);
+                } else {
+                  if (pb1 >= 0 && ps2 >= 0)
+                    add_entry(pb1, ps2, wb1 * ws2 * (-0.25 * t02), true);
+                  if (ps1 >= 0 && pb2 >= 0)
+                    add_entry(ps1, pb2, ws1 * wb2 * (-0.25 * t02), true);
+                }
+              } else {
+                Eigen::Matrix<double, 6, 1> base_vec;
+                for (int a = 0; a < 6; ++a) {
+                  const int i = voigt_i[a], j = voigt_j[a];
+                  const double d_ij = (i == j) ? 1. : 0.;
+                  base_vec(a) = (-0.25 * voigt_m[a]) * (t12 * d_ij - twopi2 * t24 * r_vec(i) * r_vec(j));
+                }
+                if (is_self) {
+                  if (pb1 >= 0 && ps2 >= 0) {
+                    const Eigen::Matrix<double, 6, 1> v = 0.5 * (wb1 * ws2) * (base_vec + M_R_mats[im_idx].transpose() * base_vec);
+                    add_block(pb1, ps2, v, true);
+                  }
+                } else {
+                  if (pb1 >= 0 && ps2 >= 0)
+                    add_block(pb1, ps2, (wb1 * ws2 * base_vec).eval(), true);
+                  if (ps1 >= 0 && pb2 >= 0) {
+                    const Eigen::Matrix<double, 1, 6> v = (ws1 * wb2) * (base_vec.transpose() * M_R_mats[im_idx]);
+                    add_block(ps1, pb2, v, true);
+                  }
+                }
+              }
+            };
+            add_b_scalar(ai1.pb, wx1, ai2.pq, wq2, ai1.pq, wq1, ai2.pb, wx2);
+            if constexpr (is_neutron)
+              add_b_scalar(ai1.pb, wx1, ai2.pd, wd2, ai1.pd, wd1, ai2.pb, wx2);
+          }
+
+          // 5) Optional odd-parity X - B and X - {Q, D}
+          if (do_xb) {
+            if (!aniso) {
+              const Eigen::Vector3d v_x1b2 = (wx1 * wx2 * 0.25 * twopi2 * t14) * r_vec;
+              const Eigen::RowVector3d v_b1x2 = -(wx1 * wx2 * 0.25 * twopi2 * t14) * (r_vec.transpose() * R_mat);
+              if (is_self) {
+                if (ai1.px >= 0 && ai1.pb >= 0)
+                  add_block(ai1.px, ai1.pb, (0.5 * (v_x1b2 + v_b1x2.transpose())).eval(), true);
+              } else {
+                if (ai1.px >= 0 && ai2.pb >= 0)
+                  add_block(ai1.px, ai2.pb, v_x1b2, true);
+                if (ai1.pb >= 0 && ai2.px >= 0)
+                  add_block(ai1.pb, ai2.px, v_b1x2, true);
+              }
+            } else {
+              Eigen::Matrix<double, 3, 6> G;
+              for (int a = 0; a < 3; ++a) {
+                for (int b = 0; b < 6; ++b) {
+                  const int ib = voigt_i[b], jb = voigt_j[b];
+                  const double d_bc = (ib == jb) ? 1. : 0.;
+                  const double d_ab = (a == ib) ? 1. : 0.;
+                  const double d_ac = (a == jb) ? 1. : 0.;
+                  G(a, b) = (wx1 * wx2 * 0.25 * voigt_m[b] * twopi2) *
+                            (t24 * (d_bc * r_vec(a) + d_ab * r_vec(jb) + d_ac * r_vec(ib))
+                             - twopi2 * t36 * r_vec(a) * r_vec(ib) * r_vec(jb));
+                }
+              }
+              const Eigen::Matrix<double, 3, 6> H_x1b2 = G * M_R_mats[im_idx];
+              const Eigen::Matrix<double, 6, 3> H_b1x2 = -G.transpose() * R_mat;
+              if (is_self) {
+                if (ai1.px >= 0 && ai1.pb >= 0)
+                  add_block(ai1.px, ai1.pb, (0.5 * (H_x1b2 + H_b1x2.transpose())).eval(), true);
+              } else {
+                if (ai1.px >= 0 && ai2.pb >= 0)
+                  add_block(ai1.px, ai2.pb, H_x1b2, true);
+                if (ai1.pb >= 0 && ai2.px >= 0)
+                  add_block(ai1.pb, ai2.px, H_b1x2, true);
+              }
+            }
+          }
+
+          if (do_xq) {
+            auto add_x_scalar = [&](int px1, double wx_1, int ps2, double ws_2,
+                                    int ps1, double ws_1, int px2, double wx_2) {
+              if (is_self) {
+                if (px1 >= 0 && ps2 >= 0) {
+                  const Eigen::Vector3d v = 0.5 * (wx_1 * ws_2 * twopi2 * t12) * (-r_vec + R_mat.transpose() * r_vec);
+                  add_block(px1, ps2, v, true);
+                }
+              } else {
+                if (px1 >= 0 && ps2 >= 0) {
+                  const Eigen::Vector3d v = -(wx_1 * ws_2 * twopi2 * t12) * r_vec;
+                  add_block(px1, ps2, v, true);
+                }
+                if (ps1 >= 0 && px2 >= 0) {
+                  const Eigen::RowVector3d v = +(ws_1 * wx_2 * twopi2 * t12) * (r_vec.transpose() * R_mat);
+                  add_block(ps1, px2, v, true);
+                }
+              }
+            };
+            add_x_scalar(ai1.px, wx1, ai2.pq, wq2, ai1.pq, wq1, ai2.px, wx2);
+            if constexpr (is_neutron)
+              add_x_scalar(ai1.px, wx1, ai2.pd, wd2, ai1.pd, wd1, ai2.px, wx2);
+          }
+        }
+      }, ns.sufficient_k(r_search1));
+    }
+
+    nondiag_spmat.setFromTriplets(triplets.begin(), triplets.end());
+  }
+
   void spec_correction(const std::vector<Geometry::Special> &specials, double alpha=1e-3, bool use_rr=true) {
+    if (specials.empty()) return;
+    const size_t n_v = params->n_params();
+    const bool has_nd = (nondiag_spmat.rows() == static_cast<int>(n_v) && nondiag_spmat.nonZeros() > 0);
+    std::vector<bool> is_spec_dof;
+    std::vector<Eigen::Triplet<double>> p_trips;
+    if (has_nd) {
+      is_spec_dof.assign(n_v, false);
+      p_trips.reserve(n_v + specials.size() * 40);
+    }
+
     for (const auto &spec : specials) {
       // TODO inefficient?
       const auto it = std::find(params->atoms.begin(), params->atoms.end(), spec.atom);
@@ -860,6 +1658,13 @@ struct LL{
       if (params->is_refined(RefineParams::Type::X)) {
         const int idx = params->get_pos_vec(j, RefineParams::Type::X);
         if (idx >= 0) {
+          if (has_nd) {
+            for (int a = 0; a < 3; ++a) is_spec_dof[idx + a] = true;
+            for (int a = 0; a < 3; ++a)
+              for (int b = 0; b < 3; ++b)
+                if (spec.Rspec_pos(a, b) != 0.)
+                  p_trips.emplace_back(idx + a, idx + b, spec.Rspec_pos(a, b));
+          }
           // correct gradient
           Eigen::Map<Eigen::Vector3d> v(&vn[idx], 3);
           v = (spec.Rspec_pos.transpose() * v).eval();
@@ -890,6 +1695,13 @@ struct LL{
           if (!params->aniso)
             am[pos] *= spec.n_mult;
           else {
+            if (has_nd) {
+              for (int a = 0; a < 6; ++a) is_spec_dof[idx + a] = true;
+              for (int a = 0; a < 6; ++a)
+                for (int b = 0; b < 6; ++b)
+                  if (spec.Rspec_aniso(a, b) != 0.)
+                    p_trips.emplace_back(idx + a, idx + b, spec.Rspec_aniso(a, b));
+            }
             // correct gradient
             Eigen::Map<Eigen::VectorXd> v(&vn[idx], 6);
             v = (spec.Rspec_aniso.transpose() * v).eval();
@@ -910,12 +1722,27 @@ struct LL{
               m += (hmax * alpha * Eigen::Matrix<double,6,6>::Identity()).eval();
             for (int i = 0; i < 6; ++i)
               a[i] = m(i, i);
-            for (int j = 0, i = 6; j < 6; ++j)
-              for (int k = j + 1; k < 6; ++k, ++i)
-                a[i] = m(j, k);
+            for (int j2 = 0, i = 6; j2 < 6; ++j2)
+              for (int k = j2 + 1; k < 6; ++k, ++i)
+                a[i] = m(j2, k);
+            for (auto t2 : {RefineParams::Type::Q, RefineParams::Type::D}) {
+              const int pos_mix = params->get_pos_mat_mixed_ll(j, RefineParams::Type::B, t2);
+              if (pos_mix >= 0) {
+                Eigen::Map<Eigen::Matrix<double, 6, 1>> vm(&am[pos_mix]);
+                vm = (spec.Rspec_aniso.transpose() * vm).eval();
+              }
+            }
           }
         }
       }
+    }
+    if (has_nd) {
+      for (size_t i = 0; i < n_v; ++i)
+        if (!is_spec_dof[i])
+          p_trips.emplace_back(static_cast<int>(i), static_cast<int>(i), 1.0);
+      Eigen::SparseMatrix<double> P_spec(n_v, n_v);
+      P_spec.setFromTriplets(p_trips.begin(), p_trips.end());
+      nondiag_spmat = (P_spec.transpose() * nondiag_spmat * P_spec).eval();
     }
   }
 };

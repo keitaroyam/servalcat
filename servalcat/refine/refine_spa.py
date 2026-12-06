@@ -280,7 +280,7 @@ def main(args):
         ccu.set_coeffs(st)
     ll = spa.LL_SPA(hkldata, st, monlib,
                     lab_obs="F_map1" if args.cross_validation else "FP",
-                    source=args.source)
+                    source=args.source, fisher=refine_cfg.fisher)
     refiner = Refine(st, geom, refine_cfg, refine_params, ll,
                      unrestrained=args.unrestrained)
 

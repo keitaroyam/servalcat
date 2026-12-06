@@ -40,28 +40,52 @@ diagonal_preconditioner(Eigen::SparseMatrix<double> &mat) {
 }
 
 struct CgSolve {
+  struct Stats {
+    double gamma_in = 0.;
+    double gamma_out = 0.;
+    int n_gamma_cycles = 0;
+    int n_iter_total = 0;
+    int n_iter_last = 0;
+    int n_neg_curv = 0;
+    int n_diverge = 0;
+    bool converged = false;
+    int n_params = 0;
+    long long nnz_geom = 0;
+    long long nnz_ll = 0;
+    long long nnz_ll_nondiag = 0;
+    long long nnz_all = 0;
+  };
+
   const GeomTarget *geom;
   const LL *ll;
   double gamma = 0.;
   double toler = 1.e-4;
   int ncycle = 2000;
   int max_gamma_cyc = 500;
+  Stats stats;
   CgSolve(const GeomTarget *geom, const LL *ll)
     : geom(geom), ll(ll) {}
 
   template<typename Preconditioner = Eigen::IdentityPreconditioner>
   Eigen::VectorXd solve(double weight, const gemmi::Logger& logger){
+    stats = Stats{};
+    stats.gamma_in = gamma;
     Eigen::VectorXd vn = Eigen::VectorXd::Map(geom->vn.data(), geom->vn.size());
     Eigen::SparseMatrix<double> am = geom->make_spmat();
+    stats.n_params = static_cast<int>(am.cols());
+    stats.nnz_geom = am.nonZeros();
     logger.mesg("diag(geom) min= ", std::to_string(am.diagonal().minCoeff()),
                 " max= ", std::to_string(am.diagonal().maxCoeff()));
     if (ll != nullptr) {
       auto ll_mat = ll->make_spmat();
+      stats.nnz_ll = ll_mat.nonZeros();
+      stats.nnz_ll_nondiag = ll->nondiag_spmat.nonZeros();
       logger.mesg("diag(data) min= ", std::to_string(ll_mat.diagonal().minCoeff()),
                   " max= ", std::to_string(ll_mat.diagonal().maxCoeff()));
       vn += Eigen::VectorXd::Map(ll->vn.data(), ll->vn.size()) * weight;
       am += ll_mat * weight;
     }
+    stats.nnz_all = am.nonZeros();
     logger.mesg("diag(all) min= ", std::to_string(am.diagonal().minCoeff()),
                 " max= ", std::to_string(am.diagonal().maxCoeff()));
     const int n = am.cols();
@@ -78,6 +102,10 @@ struct CgSolve {
       cg.setTolerance(toler);
       cg.compute(am);
       dv = cg.solve(vn);
+      stats.n_iter_total = static_cast<int>(cg.iterations());
+      stats.n_iter_last = stats.n_iter_total;
+      stats.converged = (cg.info() == Eigen::Success);
+      stats.gamma_out = gamma;
       logger.mesg("#iterations:     ", cg.iterations(), "\n",
                   "estimated error: ", std::to_string(cg.error()));
       return pmat * dv;
@@ -102,20 +130,33 @@ struct CgSolve {
       logger.mesg("Trying gamma equal ", std::to_string(gamma));
       Eigen::VectorXd r = vn - (am * dv + gamma * dv);
       double rnorm2 = r.squaredNorm();
-      if (rnorm2 < test_lim)
+      if (rnorm2 < test_lim) {
+        stats.converged = true;
         break;
+      }
 
       Eigen::VectorXd p(n), z(n), tmp(n);
       p = precond.solve(r);
       double rho0 = r.dot(p);
       bool exit_flag = false;
+      stats.n_iter_last = 0;
       for (int itr = 0; itr < ncycle; ++itr) {
         tmp.noalias() = am * p + gamma * p;
-        double alpha = rho0 / p.dot(tmp);
+        const double ptmp = p.dot(tmp);
+        if (ptmp <= 0.) {
+          ++stats.n_neg_curv;
+          logger.mesg("Non-positive curvature with gamma equal ", std::to_string(gamma));
+          step *= 1.05;
+          break;
+        }
+        ++stats.n_iter_total;
+        stats.n_iter_last = itr + 1;
+        double alpha = rho0 / ptmp;
         dv += alpha * p;
         r -= alpha * tmp;
         rnorm2 = r.squaredNorm();
         if (rnorm2 < test_lim) {
+          stats.converged = true;
           if (!gamma_flag) {
             logger.mesg("Convergence reached after ", itr+1, " iterations with no gamma cycles");
             exit_flag = true;
@@ -141,6 +182,7 @@ struct CgSolve {
         double rho1 = rho0;
         rho0 = r.dot(z);
         if (rho0 > 4 * rho1) {
+          ++stats.n_diverge;
           logger.mesg("Not converging with gamma equal ", std::to_string(gamma));
           step *= 1.05;
           break;
@@ -150,6 +192,7 @@ struct CgSolve {
       }
       if (exit_flag) break;
       if (max_gamma_cyc == 1) break; // test
+      ++stats.n_gamma_cycles;
       gamma_flag = true;
       if (!conver_flag)
         dv.setZero();
@@ -159,6 +202,7 @@ struct CgSolve {
         logger.mesg("Back to gamma equal ", std::to_string(gamma));
       }
     }
+    stats.gamma_out = gamma;
     return pmat * dv;
   }
 };

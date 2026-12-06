@@ -23,9 +23,11 @@ integr = sigmaa.integr
 class LL_Xtal:
     def __init__(self, hkldata, free, st, monlib, source="xray", mott_bethe=True,
                  use_solvent=0, use_in_est="all", use_in_target="all", twin=False, twin_mlalpha=False,
-                 addends=None, addends2=None, is_int=None, robust_func=None):
+                 addends=None, addends2=None, is_int=None, robust_func=None, fisher="nondiag"):
         assert source in ("electron", "xray", "neutron", "custom")
+        assert fisher in ("diagonal", "nondiag", "nondiag_all")
         self.source = source
+        self.fisher = fisher
         self.mott_bethe = False if source != "electron" else mott_bethe
         self.hkldata = hkldata
         self.free = free
@@ -352,15 +354,25 @@ class LL_Xtal:
 
         # second derivative
         s_array = numpy.sqrt(self.twin_data.s2_array) if self.twin_data else 1./self.hkldata.d_spacings().to_numpy()
+        inc_xbq = (self.fisher == "nondiag_all")
         if self.source == "custom":
             self.ll.make_fisher_table_diag_direct_custom(s_array, d2ll_dab2)
             self.ll.fisher_diag_from_table_custom()
+            if self.fisher != "diagonal":
+                self.ll.make_fisher_table_nondiag_custom(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
+                self.ll.fisher_nondiag_from_table_custom(include_x_b_q=inc_xbq)
         elif self.source == "neutron":
             self.ll.make_fisher_table_diag_direct_n92(s_array, d2ll_dab2)
             self.ll.fisher_diag_from_table_n92()
+            if self.fisher != "diagonal":
+                self.ll.make_fisher_table_nondiag_n92(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
+                self.ll.fisher_nondiag_from_table_n92(include_x_b_q=inc_xbq)
         else:
             self.ll.make_fisher_table_diag_direct_it92(s_array, d2ll_dab2)
             self.ll.fisher_diag_from_table_it92()
+            if self.fisher != "diagonal":
+                self.ll.make_fisher_table_nondiag_it92(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
+                self.ll.fisher_nondiag_from_table_it92(include_x_b_q=inc_xbq)
         #json.dump(dict(b=self.ll.table_bs, pp1=self.ll.pp1, bb=self.ll.bb),
         #          open("ll_fisher.json", "w"), indent=True)
         #a, (b,c) = ll.fisher_for_coo()

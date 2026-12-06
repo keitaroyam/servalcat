@@ -354,7 +354,7 @@ def main(args):
                  use_in_est=use_in_est, use_in_target=use_in_target,
                  twin=args.twin, twin_mlalpha=args.twin_mlalpha,
                  addends=addends, addends2=addends2, is_int=is_int,
-                 robust_func=robust_func)
+                 robust_func=robust_func, fisher=refine_cfg.fisher)
     refiner = Refine(st, geom, refine_cfg, refine_params, ll=ll,
                      unrestrained=args.unrestrained)
 

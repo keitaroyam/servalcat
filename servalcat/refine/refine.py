@@ -15,6 +15,7 @@ import json
 import pandas
 import scipy.sparse
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import List, Dict
 import omegaconf
 import servalcat # for version
@@ -77,6 +78,7 @@ initialisation:
   occ: {}
   dfrac:
     '[H]': 1.0
+fisher: nondiag
 """
 
 @dataclass
@@ -120,6 +122,11 @@ class PairSelection:
 class VdwExclusion:
     selections: List[str] = field(default_factory=list)
     pair_selections: List[PairSelection] = field(default_factory=list)
+class FisherMode(str, Enum):
+    diagonal = "diagonal"
+    nondiag = "nondiag"
+    nondiag_all = "nondiag_all"
+
 @dataclass
 class RefineConfig:
     atom_selection: Dict[str, SelectionConfig] = field(
@@ -149,6 +156,7 @@ class RefineConfig:
         },
         metadata={"help": ""}
     )
+    fisher: FisherMode = FisherMode.nondiag
     write_trajectory: bool = False
     exte_files: List[str] = field(default_factory=list)
 
@@ -778,6 +786,9 @@ class Refine:
         self.gamma = 0
         self.unrestrained = unrestrained
         self.prev_shift = None
+        self._last_target_parts = (0.0, 0.0)
+        self._last_shift_stats = {}
+        self._last_cycle_stats = {}
         #self.h_inherit_parent_adp = self.params.is_refined(Type.B) and not self.refine_h and self.st[0].has_hydrogen()
         #if self.h_inherit_parent_adp:
         #    self.geom.set_h_parents()
@@ -806,6 +817,8 @@ class Refine:
             logger.writeln("  weight: {}".format(self.geom.occr_w))
 
     def scale_shifts(self, dx, scale):
+        def _fin(v):
+            return float(v) if v is not None and numpy.isfinite(v) else None
         shift_allow_high =  1.0
         shift_allow_low  = -1.0
         shift_max_allow_B = 30.0
@@ -819,7 +832,11 @@ class Refine:
         dxb = dx[self.params.vec_selection(Type.B)]
         dxq = dx[self.params.vec_selection(Type.Q)]
         dxd = dx[self.params.vec_selection(Type.D)]
+        sstats = {}
         if len(dxx) > 0:
+            sstats["rms_dx_raw"] = _fin(numpy.sqrt(numpy.mean(dxx**2)))
+            sstats["max_abs_dx_raw"] = _fin(numpy.max(numpy.abs(dxx)))
+            sstats["n_clipped_x"] = int(numpy.sum((dxx > shift_allow_high) | (dxx < shift_allow_low)))
             logger.writeln("min(dx) = {}".format(numpy.min(dxx)))
             logger.writeln("max(dx) = {}".format(numpy.max(dxx)))
             logger.writeln("mean(dx)= {}".format(numpy.mean(dxx)))
@@ -828,7 +845,12 @@ class Refine:
             if self.prev_shift is not None:
                 cc = numpy.corrcoef(self.prev_shift[self.params.vec_selection(Type.X)], dxx)[0,1]
                 logger.writeln(f"cc_prev_dx = {cc}")
+                sstats["cc_prev_dx"] = _fin(cc)
+            else:
+                sstats["cc_prev_dx"] = None
         if len(dxb) > 0:
+            sstats["rms_dB_raw"] = _fin(numpy.sqrt(numpy.mean(dxb**2)))
+            sstats["max_abs_dB_raw"] = _fin(numpy.max(numpy.abs(dxb)))
             # TODO this is misleading in anisotropic case
             logger.writeln("min(dB) = {}".format(numpy.min(dxb)))
             logger.writeln("max(dB) = {}".format(numpy.max(dxb)))
@@ -836,34 +858,46 @@ class Refine:
             if self.prev_shift is not None:
                 cc = numpy.corrcoef(self.prev_shift[self.params.vec_selection(Type.B)], dxb)[0,1]
                 logger.writeln(f"cc_prev_dB = {cc}")
+                sstats["cc_prev_dB"] = _fin(cc)
+            else:
+                sstats["cc_prev_dB"] = None
             # FIXME we shouldn't apply eigen decomp to dxb
             if self.params.aniso:
+                n_clip_b = 0
                 for i in range(len(dxb)//6):
                     j = i * 6
                     a = numpy.array([[dxb[j],   dxb[j+3], dxb[j+4]],
                                      [dxb[j+3], dxb[j+1], dxb[j+5]],
                                      [dxb[j+4], dxb[j+5], dxb[j+2]]])
                     v, Q = numpy.linalg.eigh(a)
+                    n_clip_b += int(numpy.sum((v > shift_max_allow_B) | (v < shift_min_allow_B)))
                     v[v > shift_max_allow_B] = shift_max_allow_B
                     v[v < shift_min_allow_B] = shift_min_allow_B
                     a = Q.dot(numpy.diag(v)).dot(Q.T)
                     dxb[j:j+6] = a[0,0], a[1,1], a[2,2], a[0,1], a[0,2], a[1,2]
+                sstats["n_clipped_B"] = n_clip_b
             else:
+                sstats["n_clipped_B"] = int(numpy.sum((dxb > shift_max_allow_B) | (dxb < shift_min_allow_B)))
                 dxb[dxb > shift_max_allow_B] = shift_max_allow_B
                 dxb[dxb < shift_min_allow_B] = shift_min_allow_B
         if len(dxq) > 0:
+            sstats["max_abs_dq_raw"] = _fin(numpy.max(numpy.abs(dxq)))
+            sstats["n_clipped_q"] = int(numpy.sum((dxq > shift_max_allow_q) | (dxq < shift_min_allow_q)))
             logger.writeln("min(dq) = {}".format(numpy.min(dxq)))
             logger.writeln("max(dq) = {}".format(numpy.max(dxq)))
             logger.writeln("mean(dq)= {}".format(numpy.mean(dxq)))
             dxq[dxq > shift_max_allow_q] = shift_max_allow_q
             dxq[dxq < shift_min_allow_q] = shift_min_allow_q
         if len(dxd) > 0:
+            sstats["max_abs_dd_raw"] = _fin(numpy.max(numpy.abs(dxd)))
+            sstats["n_clipped_d"] = int(numpy.sum((dxd > shift_max_allow_d) | (dxd < shift_min_allow_d)))
             logger.writeln("min(dd) = {}".format(numpy.min(dxd)))
             logger.writeln("max(dd) = {}".format(numpy.max(dxd)))
             logger.writeln("mean(dd)= {}".format(numpy.mean(dxd)))
             dxd[dxd > shift_max_allow_d] = shift_max_allow_d
             dxd[dxd < shift_min_allow_d] = shift_min_allow_d
 
+        self._last_shift_stats = sstats
         return dx
 
     def set_x(self, x):
@@ -903,6 +937,7 @@ class Refine:
         else:
             ll = 0
 
+        self._last_target_parts = (float(ll), float(geom))
         f =  w * ll + geom
         return f
 
@@ -926,7 +961,13 @@ class Refine:
                 print("ratio=", nder/ader[i])
             quit()
 
+        def _fin(v):
+            return float(v) if v is not None and numpy.isfinite(v) else None
+
+        t_t0 = time.perf_counter()
         f0 = self.calc_target(weight)
+        ll0, geom0 = self._last_target_parts
+        t_grad_fisher = time.perf_counter() - t_t0
         x0 = self.get_x()
         logger.writeln("f0= {:.4e}".format(f0))
         if 0:
@@ -934,6 +975,8 @@ class Refine:
             logger.writeln(f"geom_mat=\n{self.geom.geom.target.am_spmat}")
             logger.writeln(f"  ll_vec=\n{self.ll.ll.vn}")
             logger.writeln(f"  ll_mat=\n{self.ll.ll.fisher_spmat}")
+        t_cg0 = time.perf_counter()
+        cg_info = {}
         if 1:
             use_ic = False # incomplete cholesky. problematic at least in geometry optimisation case
             logger.writeln("using cgsolve in c++, ic={}".format(use_ic))
@@ -945,6 +988,7 @@ class Refine:
                 cgsolver.gamma = self.gamma
             dx = cgsolver.solve(weight, logger, use_ic)
             self.gamma = cgsolver.gamma
+            cg_info = dict(cgsolver.stats)
         else:
             logger.writeln("using cgsolve in py")
             am = self.geom.geom.target.am_spmat
@@ -957,7 +1001,15 @@ class Refine:
             diag = numpy.sqrt(diag)
             rdiag = 1./diag # sk
             M = scipy.sparse.diags(rdiag)
+            gamma_in = float(self.gamma)
             dx, self.gamma = cgsolve.cgsolve_rm(A=am, v=vn, M=M, gamma=self.gamma)
+            cg_info = {"gamma_in": gamma_in, "gamma_out": float(self.gamma)}
+        t_cg = time.perf_counter() - t_cg0
+        f_mode = getattr(self.ll, "fisher", None) if self.ll is not None else None
+        cg_info["fisher_mode"] = f_mode.value if isinstance(f_mode, Enum) else f_mode
+        cg_info["d_max_active"] = float(self.ll.ll.d_max_active) if (self.ll is not None and self.ll.ll is not None) else 0.0
+        cg_info["time_grad_fisher_sec"] = round(t_grad_fisher, 6)
+        cg_info["time_cg_sec"] = round(t_cg, 6)
 
         if 0: # to check hessian scale
             with open("minimise_line.dat", "w") as ofs:
@@ -973,36 +1025,96 @@ class Refine:
         if self.ll is not None:
             grad0 += weight * numpy.array(self.ll.ll.vn)
 
+        t_ls0 = time.perf_counter()
         ret = True # success
-        shift_scale = 1
+        shift_scale = 1.0
+        n_backtrack = 0
+        n_target_evals = 0
+        quad_interp_tried = False
+        quad_interp_accepted = False
+        alpha_q_val = None
+        fq_val = None
+        f1_full = None
+        ll1_full = None
+        geom1_full = None
+        dg0_full = None
+        full_shift_stats = {}
+
         for i in range(3):
-            shift_scale = 1/2**i
+            shift_scale = 1 / 2**i
             dx2 = self.scale_shifts(dx, shift_scale)
+            if i == 0:
+                full_shift_stats = dict(self._last_shift_stats)
             dg0 = -float(numpy.dot(grad0, dx2))
             self.set_x(x0 - dx2)
             f1 = self.calc_target(weight, target_only=True)
+            ll1, geom1 = self._last_target_parts
+            n_target_evals += 1
+            if i == 0:
+                f1_full = _fin(f1)
+                ll1_full = _fin(ll1)
+                geom1_full = _fin(geom1)
+                dg0_full = _fin(dg0)
             logger.writeln("f1, {}= {:.4e}".format(i, f1))
             if i == 0 and self.ll is not None and dg0 < 0 and f1 < f0 and (f1 - f0) > 0.30 * dg0:
                 denom = 2.0 * (f1 - f0 - dg0)
                 if denom > 0:
+                    quad_interp_tried = True
                     alpha_q = float(numpy.clip(-dg0 / denom, 0.25, 0.75))
+                    alpha_q_val = _fin(alpha_q)
                     dx_q = self.scale_shifts(dx, alpha_q)
                     self.set_x(x0 - dx_q)
                     fq = self.calc_target(weight, target_only=True)
+                    ll_q, geom_q = self._last_target_parts
+                    n_target_evals += 1
+                    fq_val = _fin(fq)
                     logger.writeln("f1, q({:.2f})= {:.4e}".format(alpha_q, fq))
                     if fq < f1:
+                        quad_interp_accepted = True
                         shift_scale = alpha_q
                         dx2 = dx_q
                         f1 = fq
+                        ll1, geom1 = ll_q, geom_q
                     else:
                         self.set_x(x0 - dx2)
             if f1 < f0:
+                n_backtrack = i
                 break
         else:
             ret = False
+            n_backtrack = 3
             logger.writeln("WARNING: function not minimised")
             #self.set_x(x0) # Refmac accepts it even when function increases
 
+        cg_info["time_linesearch_sec"] = round(time.perf_counter() - t_ls0, 6)
+        actual_over_pred_full = (
+            _fin((f1_full - f0) / dg0_full)
+            if (f1_full is not None and dg0_full is not None and dg0_full != 0.0)
+            else None
+        )
+        step_info = {
+            "f0": _fin(f0),
+            "f1_full": f1_full,
+            "fval": _fin(f1),
+            "ll0": _fin(ll0),
+            "ll1_full": ll1_full,
+            "ll1": _fin(ll1),
+            "geom0": _fin(geom0),
+            "geom1_full": geom1_full,
+            "geom1": _fin(geom1),
+            "dg0_full": dg0_full,
+            "actual_over_pred_full": actual_over_pred_full,
+            "shift_scale": float(shift_scale),
+            "backtracked": bool(shift_scale < 1.0 or not ret),
+            "n_backtrack": int(n_backtrack),
+            "quad_interp_tried": bool(quad_interp_tried),
+            "quad_interp_accepted": bool(quad_interp_accepted),
+            "alpha_q": alpha_q_val,
+            "fq": fq_val,
+            "n_target_evals": int(n_target_evals),
+            **full_shift_stats,
+        }
+        self._last_cycle_stats = {"step": step_info, "cg": cg_info}
         self.prev_shift = dx2
         return ret, shift_scale, f1
 
@@ -1049,7 +1161,7 @@ class Refine:
             if self.params.is_refined_any():
                 is_ok, shift_scale, fval = self.run_cycle(weight=weight)
                 stats.append({"Ncyc": len(stats), "shift_scale": shift_scale, "fval": fval, "fval_decreased": is_ok,
-                              "weight": weight})
+                              "weight": weight, **self._last_cycle_stats})
             elif occ_refine_flag:
                 stats.append({"Ncyc": len(stats)})
             if occ_refine_flag:

@@ -30,9 +30,11 @@ def calc_D_and_S(hkldata, lab_obs): # simplified version of fofc.calc_D_and_S()
 # calc_D_and_S()
 
 class LL_SPA:
-    def __init__(self, hkldata, st, monlib, lab_obs, source="electron", mott_bethe=True):
+    def __init__(self, hkldata, st, monlib, lab_obs, source="electron", mott_bethe=True, fisher="nondiag"):
         assert source in ("electron", "xray", "custom")
+        assert fisher in ("diagonal", "nondiag", "nondiag_all")
         self.source = source
+        self.fisher = fisher
         self.mott_bethe = False if source != "electron" else mott_bethe
         self.hkldata = hkldata
         self.lab_obs = lab_obs
@@ -154,7 +156,8 @@ class LL_SPA:
             dll_dab *= self.hkldata.d_spacings()**2 * gemmi.mott_bethe_const()
             d2ll_dab2 *= gemmi.mott_bethe_const()**2
 
-        # we need V for Hessian and V**2/n for gradient.
+        # we need V for TableS3 Hessian and V**2/n for gradient.
+        d2ll_dab2_raw = d2ll_dab2.copy() if self.fisher != "diagonal" else None
         d2ll_dab2 *= self.hkldata.cell.volume
         dll_dab_den = self.hkldata.fft_map(data=dll_dab * self.hkldata.debye_waller_factors(b_iso=-blur))
         dll_dab_den.array[:] *= self.hkldata.cell.volume**2 / dll_dab_den.point_count
@@ -166,14 +169,22 @@ class LL_SPA:
             self.ll.calc_grad_it92(dll_dab_den, blur)
 
         # second derivative
+        s_array = 1./self.hkldata.d_spacings().to_numpy()
+        inc_xbq = (self.fisher == "nondiag_all")
         d2dfw_table = ext.TableS3(*self.hkldata.d_min_max())
-        d2dfw_table.make_table(1./self.hkldata.d_spacings(), d2ll_dab2)
+        d2dfw_table.make_table(s_array, d2ll_dab2)
         if self.source == "custom":
             self.ll.make_fisher_table_diag_fast_custom(d2dfw_table, 1.)
             self.ll.fisher_diag_from_table_custom()
+            if self.fisher != "diagonal":
+                self.ll.make_fisher_table_nondiag_custom(s_array, d2ll_dab2_raw, include_x_b_q=inc_xbq)
+                self.ll.fisher_nondiag_from_table_custom(include_x_b_q=inc_xbq)
         else:
             self.ll.make_fisher_table_diag_fast_it92(d2dfw_table)
             self.ll.fisher_diag_from_table_it92()
+            if self.fisher != "diagonal":
+                self.ll.make_fisher_table_nondiag_it92(s_array, d2ll_dab2_raw, include_x_b_q=inc_xbq)
+                self.ll.fisher_nondiag_from_table_it92(include_x_b_q=inc_xbq)
         #json.dump(dict(b=self.ll.table_bs, pp1=self.ll.pp1, bb=self.ll.bb),
         #          open("ll_fisher.json", "w"), indent=True)
         #a, (b,c) = ll.fisher_for_coo()
