@@ -1186,7 +1186,8 @@ struct LL{
   }
 
   template <typename Table, bool is_neutron=false>
-  void fisher_nondiag_from_table(bool include_x_b_q=false) {
+  void fisher_nondiag_from_table(bool include_x_b_q=false,
+                                 gemmi::NeighborSearch *ns_ext=nullptr) {
     if (params->is_refined(RefineParams::Type::D) && !is_neutron)
       gemmi::fail("Deuterium fraction refinement only works for neutron data.");
     const size_t n_v = params->n_params();
@@ -1194,6 +1195,8 @@ struct LL{
     nondiag_spmat.setZero();
     if (nd_tables.n_d < 2 || nd_tables.d_max_active <= 0. || model_ptr == nullptr)
       return;
+    if (ns_ext && ns_ext->model != model_ptr)
+      gemmi::fail("NeighborSearch model mismatch in fisher_nondiag_from_table");
 
     const size_t n_atoms = params->atoms.size();
     constexpr int N = Table::Coef::ncoeffs;
@@ -1236,6 +1239,7 @@ struct LL{
 
     std::vector<AtomND> ainfo(n_atoms);
     double max_b_iso = 0.;
+    bool has_active_h = false;
     for (size_t i = 0; i < n_atoms; ++i) {
       const gemmi::Atom &atom = *params->atoms[i];
       auto &ai = ainfo[i];
@@ -1247,6 +1251,7 @@ struct LL{
       ai.pd = ref_d ? params->get_pos_vec_ll(i, RefineParams::Type::D) : -1;
       ai.active = (ai.px >= 0 || ai.pb >= 0 || ai.pq >= 0 || ai.pd >= 0);
       if (!ai.active) continue;
+      if (atom.is_hydrogen()) has_active_h = true;
       // Use B_max (= B_iso for isotropic atoms, max eigenvalue for anisotropic atoms) so that
       // H_diag^true - H_diag^iso(B_max) >= 0 in Loewner order, guaranteeing H_diag^true + H_nondiag(B_max) >= 0.
       ai.b_iso = atom_min_max_b(atom).second;
@@ -1275,8 +1280,14 @@ struct LL{
       }
     }
 
-    gemmi::NeighborSearch ns(*const_cast<gemmi::Model*>(model_ptr), cell, std::max(3.0, nd_tables.d_max_active));
-    ns.populate(true);
+    if (ns_ext && has_active_h && !ns_ext->include_h)
+      gemmi::fail("NeighborSearch must include hydrogens in fisher_nondiag_from_table");
+    std::optional<gemmi::NeighborSearch> ns_local;
+    if (!ns_ext) {
+      ns_local.emplace(*const_cast<gemmi::Model*>(model_ptr), cell, std::max(3.0, nd_tables.d_max_active));
+      ns_local->populate(has_active_h);
+    }
+    gemmi::NeighborSearch &ns = ns_ext ? *ns_ext : *ns_local;
 
     const auto &gcell = ns.grid.unit_cell;
     const size_t n_im = gcell.images.size() + 1;

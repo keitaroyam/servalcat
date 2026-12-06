@@ -139,7 +139,7 @@ class LL_SPA:
         ret["ml"] = self.hkldata.binned_df["ml"].copy()
         return ret
 
-    def calc_grad(self, refine_params, specs):
+    def calc_grad(self, refine_params, specs=None, ns=None):
         dll_dab = numpy.empty_like(self.hkldata.df[self.lab_obs])
         d2ll_dab2 = numpy.zeros(len(self.hkldata.df.index))
         blur = utils.model.determine_blur_for_dencalc(self.st, self.d_min_max[0] / 3) # TODO need more work
@@ -178,13 +178,13 @@ class LL_SPA:
             self.ll.fisher_diag_from_table_custom()
             if self.fisher != "diagonal":
                 self.ll.make_fisher_table_nondiag_custom(s_array, d2ll_dab2_raw, include_x_b_q=inc_xbq)
-                self.ll.fisher_nondiag_from_table_custom(include_x_b_q=inc_xbq)
+                self.ll.fisher_nondiag_from_table_custom(include_x_b_q=inc_xbq, ns=ns)
         else:
             self.ll.make_fisher_table_diag_fast_it92(d2dfw_table)
             self.ll.fisher_diag_from_table_it92()
             if self.fisher != "diagonal":
                 self.ll.make_fisher_table_nondiag_it92(s_array, d2ll_dab2_raw, include_x_b_q=inc_xbq)
-                self.ll.fisher_nondiag_from_table_it92(include_x_b_q=inc_xbq)
+                self.ll.fisher_nondiag_from_table_it92(include_x_b_q=inc_xbq, ns=ns)
         #json.dump(dict(b=self.ll.table_bs, pp1=self.ll.pp1, bb=self.ll.bb),
         #          open("ll_fisher.json", "w"), indent=True)
         #a, (b,c) = ll.fisher_for_coo()

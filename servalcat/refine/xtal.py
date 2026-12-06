@@ -244,7 +244,7 @@ class LL_Xtal:
             logger.writeln("R1 is calculated for reflections with I/sigma>2.")
         return ret
 
-    def calc_grad(self, refine_params, specs=None):
+    def calc_grad(self, refine_params, specs=None, ns=None):
         blur = utils.model.determine_blur_for_dencalc(self.st, self.d_min_max[0] / 3) # TODO need more work
         logger.writeln("blur for deriv= {:.2f}".format(blur))
         if self.twin_data:
@@ -360,19 +360,19 @@ class LL_Xtal:
             self.ll.fisher_diag_from_table_custom()
             if self.fisher != "diagonal":
                 self.ll.make_fisher_table_nondiag_custom(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
-                self.ll.fisher_nondiag_from_table_custom(include_x_b_q=inc_xbq)
+                self.ll.fisher_nondiag_from_table_custom(include_x_b_q=inc_xbq, ns=ns)
         elif self.source == "neutron":
             self.ll.make_fisher_table_diag_direct_n92(s_array, d2ll_dab2)
             self.ll.fisher_diag_from_table_n92()
             if self.fisher != "diagonal":
                 self.ll.make_fisher_table_nondiag_n92(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
-                self.ll.fisher_nondiag_from_table_n92(include_x_b_q=inc_xbq)
+                self.ll.fisher_nondiag_from_table_n92(include_x_b_q=inc_xbq, ns=ns)
         else:
             self.ll.make_fisher_table_diag_direct_it92(s_array, d2ll_dab2)
             self.ll.fisher_diag_from_table_it92()
             if self.fisher != "diagonal":
                 self.ll.make_fisher_table_nondiag_it92(s_array, d2ll_dab2, include_x_b_q=inc_xbq)
-                self.ll.fisher_nondiag_from_table_it92(include_x_b_q=inc_xbq)
+                self.ll.fisher_nondiag_from_table_it92(include_x_b_q=inc_xbq, ns=ns)
         #json.dump(dict(b=self.ll.table_bs, pp1=self.ll.pp1, bb=self.ll.bb),
         #          open("ll_fisher.json", "w"), indent=True)
         #a, (b,c) = ll.fisher_for_coo()

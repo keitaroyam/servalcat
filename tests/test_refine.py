@@ -761,6 +761,13 @@ refine:
             self.assertLess(numpy.linalg.norm(a_blk - e_blk) / max(numpy.linalg.norm(e_blk), 1e-3), 0.05,
                             msg=f"neutron block={name}")
 
+        ll_n.calc_grad(params_n)
+        h_internal_ns = ll_n.ll.fisher_spmat.toarray()
+        ns_ext = gemmi.NeighborSearch(st_n, 4.).populate()
+        ll_n.calc_grad(params_n, ns=ns_ext)
+        h_external_ns = ll_n.ll.fisher_spmat.toarray()
+        self.assertTrue(numpy.allclose(h_internal_ns, h_external_ns, rtol=1e-12, atol=1e-12))
+
         # 3) YAML config check (refine.fisher: diagonal vs nondiag vs nondiag_all)
         mtzin = os.path.join(root, "5e5z", "5e5z.mtz.gz")
         pdbin = os.path.join(root, "5e5z", "5e5z.pdb.gz")

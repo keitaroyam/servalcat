@@ -836,7 +836,9 @@ struct Geometry {
     }
     on_valid_vdw(vdw);
   }
-  void setup_nonbonded(bool skip_critical_dist, bool repulse_undefined_angles);
+  void setup_nonbonded(bool skip_critical_dist=false,
+                       bool repulse_undefined_angles=true,
+                       gemmi::NeighborSearch *ns_ext=nullptr);
   void setup_ncsr(const NcsList &ncslist);
   bool in_same_plane(const gemmi::Atom *a1, const gemmi::Atom *a2) const {
     return std::binary_search(plane_pairs.begin(), plane_pairs.end(),
@@ -1234,7 +1236,8 @@ inline void Geometry::set_vdw_values(Geometry::Vdw &vdw, int d_1_2) const {
 // sets up nonbonded interactions for vdwr, ADP restraints, and jellybody
 // group_idxes from occupancy group definition. 0 means not belongig to any group
 inline void Geometry::setup_nonbonded(bool skip_critical_dist,
-                                      bool repulse_undefined_angles) {
+                                      bool repulse_undefined_angles,
+                                      gemmi::NeighborSearch *ns_ext) {
   if (!skip_critical_dist && ener_lib == nullptr) gemmi::fail("set ener_lib");
   // set hbtypes for hydrogen
   if (!skip_critical_dist && hbtypes.empty())
@@ -1242,8 +1245,18 @@ inline void Geometry::setup_nonbonded(bool skip_critical_dist,
   vdws.clear();
 
   // Reference: Refmac vdw_and_contacts.f
-  gemmi::NeighborSearch ns(st.first_model(), st.cell, 4);
-  ns.populate();
+  if (ns_ext) {
+    if (ns_ext->model != &st.first_model())
+      gemmi::fail("NeighborSearch model mismatch in setup_nonbonded");
+    if (!ns_ext->include_h && gemmi::has_hydrogen(st.first_model()))
+      gemmi::fail("NeighborSearch must include hydrogens in setup_nonbonded");
+  }
+  std::optional<gemmi::NeighborSearch> ns_local;
+  if (!ns_ext) {
+    ns_local.emplace(st.first_model(), st.cell, 4);
+    ns_local->populate();
+  }
+  gemmi::NeighborSearch &ns = ns_ext ? *ns_ext : *ns_local;
   const float max_vdwr = 2.98f; // max from ener_lib, Cs.
   // we can reduce memory usage when ridge/adpr/ncsr not used - these max_dist parameters should be set zero
   const float max_other_sq = sq(std::max(ridge_dmax, std::max(adpr_max_dist, ncsr_max_dist)));

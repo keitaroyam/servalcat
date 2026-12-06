@@ -378,9 +378,9 @@ class Geom:
 
     def setup_target(self):
         self.geom.setup_target(self.params.is_refined(Type.Q))
-    def setup_nonbonded(self):
+    def setup_nonbonded(self, ns=None):
         skip_critical_dist = not self.params.is_refined(Type.X) or self.unrestrained
-        self.geom.setup_nonbonded(skip_critical_dist=skip_critical_dist)
+        self.geom.setup_nonbonded(skip_critical_dist=skip_critical_dist, ns=ns)
         if self.ncslist:
             self.geom.setup_ncsr(self.ncslist)
     def setup_occ_constraint(self, lambda_ini=0., u_ini=100.):
@@ -689,9 +689,9 @@ class GroupOccupancy:
         f = ll.calc_target() - numpy.dot(ls, c) + 0.5 * u * numpy.sum(c**2)
         return f
     
-    def grad(self, x, ll, ls, u):
+    def grad(self, x, ll, ls, u, ns=None):
         c = self.constraint(x)
-        ll.calc_grad(self.params, specs=None)
+        ll.calc_grad(self.params, specs=None, ns=ns)
         #print("grad=", ll.ll.vn)
         #print("diag=", ll.ll.am)
         assert len(ll.ll.vn) == len(ll.ll.am)
@@ -712,7 +712,7 @@ class GroupOccupancy:
 
         return vn, diag
         
-    def refine(self, ll, alpha=1.1):
+    def refine(self, ll, alpha=1.1, ns=None):
         # Refinement of grouped occupancies using augmented Lagrangian
         # f(x) = LL(x) - sum_j (lambda_j c_j(x)) + u/2 sum_j (c_j(x))^2
         # with c_j(x) = 0 constraints
@@ -729,7 +729,7 @@ class GroupOccupancy:
         for cyc in range(self.ncycle):
             ret.append({"Ncyc": cyc+1, "f0": f0})
             logger.writeln("occ_{}_f0= {:.4e}".format(cyc, f0))
-            vn, diag = self.grad(x0, ll, ls, u)
+            vn, diag = self.grad(x0, ll, ls, u, ns=ns)
             #diag0 = diag.copy()
             diag[diag < 1e-6] = 1.
             dx = -vn / diag
@@ -783,6 +783,7 @@ class Refine:
         self.params = refine_params
         self.geom = geom
         self.ll = ll
+        self.ns = None
         self.gamma = 0
         self.unrestrained = unrestrained
         self.prev_shift = None
@@ -900,6 +901,9 @@ class Refine:
         self._last_shift_stats = sstats
         return dx
 
+    def update_neighbor_search(self):
+        self.ns = gemmi.NeighborSearch(self.st, 4.).populate()
+
     def set_x(self, x):
         self.params.set_x(x, min_b=0.5)
         max_occ = {}
@@ -916,12 +920,17 @@ class Refine:
 
         if self.ll is not None:
             self.ll.update_fc()
-        
-        self.geom.setup_nonbonded() # if refine_xyz=False, no need to do it every time
-        self.geom.setup_target()
-        logger.writeln("vdws = {}".format(len(self.geom.geom.vdws)))
-        logger.writeln(f"atoms = {len(self.params.atoms)}")
-        logger.writeln(f"pairs = {self.geom.geom.target.n_pairs()}")
+
+        need_ns = self.ns is None or self.params.is_refined(Type.X)
+        need_nonbonded = need_ns or self.params.is_refined(Type.Q)
+        if need_ns:
+            self.update_neighbor_search()
+        if need_nonbonded:
+            self.geom.setup_nonbonded(ns=self.ns)
+            self.geom.setup_target()
+            logger.writeln("vdws = {}".format(len(self.geom.geom.vdws)))
+            logger.writeln(f"atoms = {len(self.params.atoms)}")
+            logger.writeln(f"pairs = {self.geom.geom.target.n_pairs()}")
 
     def get_x(self):
         return numpy.array(self.params.get_x())
@@ -933,7 +942,9 @@ class Refine:
             ll = self.ll.calc_target()
             logger.writeln(" ll= {}".format(ll))
             if not target_only:
-                self.ll.calc_grad(self.params, self.geom.geom.specials)
+                if self.ns is None:
+                    self.update_neighbor_search()
+                self.ll.calc_grad(self.params, self.geom.geom.specials, ns=self.ns)
         else:
             ll = 0
 
@@ -1124,7 +1135,8 @@ class Refine:
         self.print_weights()
         stats = [{"Ncyc": 0}]
         self.params.ensure_occ_constraints()
-        self.geom.setup_nonbonded()
+        self.update_neighbor_search()
+        self.geom.setup_nonbonded(ns=self.ns)
         self.geom.setup_target()
         self.geom.setup_occ_constraint(u_ini=self.cfg.occ_group_const_mu)
         logger.writeln("vdws = {}".format(len(self.geom.geom.vdws)))
@@ -1165,7 +1177,9 @@ class Refine:
             elif occ_refine_flag:
                 stats.append({"Ncyc": len(stats)})
             if occ_refine_flag:
-                stats[-1]["occ_refine"] = self.geom.group_occ.refine(self.ll)
+                stats[-1]["occ_refine"] = self.geom.group_occ.refine(self.ll, ns=self.ns)
+                self.geom.setup_nonbonded(ns=self.ns)
+                self.geom.setup_target()
             if debug: utils.fileio.write_model(self.st, "refined_{:02d}".format(i+1), pdb=True)#, cif=True)
             stats[-1]["geom"] = self.geom.show_model_stats(show_outliers=(i==ncycles-1))
             if self.params.occ_group_constraints:

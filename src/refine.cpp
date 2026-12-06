@@ -1128,7 +1128,8 @@ void add_refine(nb::module_& m) {
     .def("clear_target", &Geometry::clear_target)
     .def("setup_nonbonded", &Geometry::setup_nonbonded,
          nb::arg("skip_critical_dist")=false,
-         nb::arg("repulse_undefined_angles")=true)
+         nb::arg("repulse_undefined_angles")=true,
+         nb::arg("ns")=nb::none())
     .def("setup_ncsr", &Geometry::setup_ncsr)
     .def("calc", &Geometry::calc, nb::arg("use_nucleus"), nb::arg("check_only"),
          nb::arg("wbond")=1, nb::arg("wangle")=1, nb::arg("wtors")=1,
@@ -1292,11 +1293,11 @@ void add_refine(nb::module_& m) {
          nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=2.0,
          nb::arg("include_x_b_q")=false, nb::arg("d_max")=0.0, nb::arg("d_tol")=0.02, nb::arg("n_s")=160)
     .def("fisher_nondiag_from_table_it92", &LL::fisher_nondiag_from_table<gemmi::IT92<double>>,
-         nb::arg("include_x_b_q")=false)
+         nb::arg("include_x_b_q")=false, nb::arg("ns")=nb::none())
     .def("fisher_nondiag_from_table_n92", &LL::fisher_nondiag_from_table<gemmi::Neutron92<double>, true>,
-         nb::arg("include_x_b_q")=false)
+         nb::arg("include_x_b_q")=false, nb::arg("ns")=nb::none())
     .def("fisher_nondiag_from_table_custom", &LL::fisher_nondiag_from_table<gemmi::CustomCoef<double>>,
-         nb::arg("include_x_b_q")=false)
+         nb::arg("include_x_b_q")=false, nb::arg("ns")=nb::none())
     .def("spec_correction", &LL::spec_correction,
          nb::arg("specials"), nb::arg("alpha")=1e-3, nb::arg("use_rr")=true)
     .def_prop_ro("fisher_spmat", &LL::make_spmat)
