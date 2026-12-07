@@ -111,7 +111,7 @@ class RestraintWeights:
     tors: RestraintWeightAdaptive = field(default_factory=RestraintWeightAdaptive)
     chir: RestraintWeightAdaptive = field(default_factory=RestraintWeightAdaptive)
     plane: RestraintWeightAdaptive = field(default_factory=RestraintWeightAdaptive)
-    vdw: RestraintWeightAdaptive = field(default_factory=RestraintWeightAdaptive)
+    vdw: RestraintWeightAdaptive = field(default_factory=lambda: RestraintWeightAdaptive(weight=2.0))
     ncs: RestraintWeight = field(default_factory=RestraintWeight)
     stack: RestraintWeight = field(default_factory=RestraintWeight)
 @dataclass
