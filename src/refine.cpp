@@ -1205,6 +1205,7 @@ void add_refine(nb::module_& m) {
          [](Geometry& self, const std::vector<gemmi::CRA> &targets,
             bool repulse_undefined_angles) {
            if (self.ener_lib == nullptr) gemmi::fail("set ener_lib");
+           self.has_hydrogen = gemmi::has_hydrogen(self.st.first_model());
            if (self.hbtypes.empty())
              self.setup_hbtypes();
            // parent to hydrogen atoms

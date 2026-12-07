@@ -904,6 +904,141 @@ refine:
         self.assertLessEqual(st_tbl[-1]["step"]["rms_dxyz"], st_tbl[-1]["step"]["max_dxyz"] + 1e-12)
         self.assertLessEqual(st_tbl[-1]["step"]["rms_dB"], st_tbl[-1]["step"]["max_dB"] + 1e-12)
 
+    def test_vdw_14_and_weight_adjust_floor(self):
+        from servalcat.refine.refine import Geom, RefineParams, load_config
+        from servalcat import utils
+
+        # 1) Build an ideal chair 6-ring + acyclic tail (GLC: C1-C2-C3-C4-C5-O5 chair ring + exocyclic C6-O6)
+        st_glc = gemmi.Structure()
+        st_glc.cell = gemmi.UnitCell(20.0, 20.0, 20.0, 90.0, 90.0, 90.0)
+        st_glc.spacegroup_hm = "P 1"
+        model = gemmi.Model(1)
+        chain = gemmi.Chain("A")
+        res = gemmi.Residue()
+        res.name = "GLC"
+        res.seqid = gemmi.SeqId("1")
+        # Standard chair coordinates for beta-D-glucose heavy atoms
+        glc_coords = [
+            ("C1",  "C", ( 1.40,  0.00,  0.25)),
+            ("C2",  "C", ( 0.70,  1.25, -0.25)),
+            ("C3",  "C", (-0.75,  1.25,  0.25)),
+            ("C4",  "C", (-1.45,  0.00, -0.25)),
+            ("C5",  "C", (-0.70, -1.20,  0.25)),
+            ("O5",  "O", ( 0.70, -1.15, -0.25)),
+            ("O1",  "O", ( 2.75,  0.00, -0.15)),
+            ("O2",  "O", ( 1.35,  2.40,  0.20)),
+            ("O3",  "O", (-1.40,  2.40, -0.20)),
+            ("O4",  "O", (-2.80,  0.00,  0.15)),
+            ("C6",  "C", (-1.35, -2.50, -0.20)),
+            ("O6",  "O", (-0.65, -3.60,  0.30)),
+        ]
+        for aname, el, pos in glc_coords:
+            a = gemmi.Atom()
+            a.name = aname
+            a.element = gemmi.Element(el)
+            a.pos = gemmi.Position(*pos)
+            a.occ = 1.0
+            a.b_iso = 20.0
+            res.add_atom(a)
+        # Add second distant-in-graph GLC residue ~3.6 A away to test >=1-5 nonbonded vdw vs vdwh
+        res2 = gemmi.Residue()
+        res2.name = "GLC"
+        res2.seqid = gemmi.SeqId("2")
+        for aname, el, (x, y, z) in glc_coords:
+            a = gemmi.Atom()
+            a.name = aname
+            a.element = gemmi.Element(el)
+            a.pos = gemmi.Position(x, y, z + 3.6)
+            a.occ = 1.0
+            a.b_iso = 20.0
+            res2.add_atom(a)
+        chain.add_residue(res)
+        chain.add_residue(res2)
+        model.add_chain(chain)
+        st_glc.add_model(model)
+        monlib = utils.restraints.load_monomer_library(st_glc)
+
+        cfg = load_config(None, None, None)
+        self.assertEqual(cfg.geom_weights.vdw.weight, 2.0)
+        cfg_vdwr2 = load_config(None, None, utils.restraints.refmac_keywords.RefmacKeywords([["vdwr 2"]]))
+        self.assertEqual(cfg_vdwr2.geom_weights.vdw.weight, 2.0)
+        cfg_vdwr1 = load_config(None, None, utils.restraints.refmac_keywords.RefmacKeywords([["vdwr 1"]]))
+        self.assertEqual(cfg_vdwr1.geom_weights.vdw.weight, 1.0)
+        # (a) Without hydrogens: >=1-5 uses vdwh_radius, 1-4 uses vdw_radius, intra-6-ring 1-4 skipped
+        st_noh = st_glc.clone()
+        topo_noh = gemmi.prepare_topology(st_noh, monlib, h_change=gemmi.HydrogenChange.Remove, warnings=None)
+        params_noh = RefineParams(st_noh, refine_xyz=True)
+        geom_noh = Geom(st_noh, topo_noh, monlib, params_noh, cfg)
+        self.assertEqual(geom_noh.calc_kwds["wvdw"], 2.0)
+        self.assertAlmostEqual(geom_noh.geom.vdw_sdi_vdw, 0.2)
+        geom_noh.setup_nonbonded()
+
+        ring_atoms = {"C1", "C2", "C3", "C4", "C5", "O5"}
+        tors_pairs_noh = {}
+        nonb_c2_c2_noh = None
+        for v in geom_noh.geom.vdws:
+            a1, a2 = v.atoms[0], v.atoms[1]
+            c1 = geom_noh.lookup[a1]
+            c2 = geom_noh.lookup[a2]
+            if v.type == 2 and c1.residue.seqid == c2.residue.seqid:
+                pair = tuple(sorted((a1.name, a2.name)))
+                tors_pairs_noh[pair] = v.value
+                # Intra-6-ring antipodal pairs (C1-C4, C2-C5, C3-O5) must be excluded!
+                self.assertFalse(a1.name in ring_atoms and a2.name in ring_atoms,
+                                 f"Intra-6-ring 1-4 pair {pair} should have been skipped")
+            if v.type == 1 and c1.residue.seqid != c2.residue.seqid and a1.name == "C2" and a2.name == "C2":
+                nonb_c2_c2_noh = v.value
+
+        # Exocyclic 1-4 pair O5-C5-C6-O6 -> (O5, O6): bare vdw (1.52 + 1.52) + (-0.15 - 0.15) = 2.74
+        self.assertIn(("O5", "O6"), tors_pairs_noh)
+        self.assertAlmostEqual(tors_pairs_noh[("O5", "O6")], 1.52 + 1.52 - 0.30, places=5)
+        # Exocyclic 1-4 pair C4-C5-C6-O6 -> (C4, O6): bare vdw (1.70 + 1.52) + (-0.20 - 0.15) = 2.87 (NOT vdwh 1.95!)
+        self.assertIn(("C4", "O6"), tors_pairs_noh)
+        self.assertAlmostEqual(tors_pairs_noh[("C4", "O6")], 1.70 + 1.52 - 0.35, places=5)
+        # Inter-residue >=1-5 CH1..CH1 without H uses vdwh_radius (1.95 + 1.95 = 3.90)
+        self.assertIsNotNone(nonb_c2_c2_noh)
+        self.assertAlmostEqual(nonb_c2_c2_noh, 1.95 + 1.95, places=5)
+
+        # (b) With hydrogens: >=1-5 switches to bare vdw_radius (1.70 + 1.70 = 3.40), 1-4 stays identical
+        st_h = st_glc.clone()
+        topo_h = gemmi.prepare_topology(st_h, monlib, h_change=gemmi.HydrogenChange.ReAddKnown, warnings=None)
+        params_h = RefineParams(st_h, refine_xyz=True)
+        geom_h = Geom(st_h, topo_h, monlib, params_h, cfg)
+        geom_h.setup_nonbonded()
+        nonb_c2_c2_h = None
+        tors_c4_o6_h = None
+        for v in geom_h.geom.vdws:
+            a1, a2 = v.atoms[0], v.atoms[1]
+            c1 = geom_h.lookup[a1]
+            c2 = geom_h.lookup[a2]
+            if v.type == 1 and c1.residue.seqid != c2.residue.seqid and a1.name == "C2" and a2.name == "C2":
+                nonb_c2_c2_h = v.value
+            if v.type == 2 and c1.residue.seqid == c2.residue.seqid and {a1.name, a2.name} == {"C4", "O6"}:
+                tors_c4_o6_h = v.value
+        self.assertIsNotNone(nonb_c2_c2_h)
+        self.assertAlmostEqual(nonb_c2_c2_h, 1.70 + 1.70, places=5)
+        self.assertAlmostEqual(tors_c4_o6_h, 1.70 + 1.52 - 0.35, places=5)
+
+        # 2) Verify weight_adjust halts runaway weight collapse when geometry has an internal bond_rmsZ floor
+        # Use overly stiff VDW (vdwr 20) + tight target z_high (0.20) so pure-geometry bond_rmsZ floor > z_high
+        mtzin = os.path.join(root, "5e5z", "5e5z.mtz.gz")
+        pdbin = os.path.join(root, "5e5z", "5e5z.pdb.gz")
+        with open("stiff_vdw.txt", "w") as f:
+            f.write("vdwr 20\n")
+        sys.argv = ["", "refine_xtal_norefmac", "--model", pdbin, "--hklin", mtzin,
+                    "-s", "xray", "--labin", "I,SIGI,FREE", "--nbins", "5",
+                    "--ncycle", "8", "--weight", "4.0",
+                    "--target_bond_rmsz_range", "0.10", "0.20",
+                    "--keyword_file", "stiff_vdw.txt", "-o", "floor_guard"]
+        main()
+        with open("floor_guard_stats.json") as f:
+            stats_fl = json.load(f)
+        weights_fl = [s["weight"] for s in stats_fl[1:]]
+        # Without floor protection, 6 consecutive 0.5x cuts would drive weight from 4.0 -> 0.0625;
+        # with elasticity floor estimation, weight must stabilize well above 0.8.
+        self.assertGreater(weights_fl[-1], 0.8)
+        self.assertEqual(weights_fl[-1], weights_fl[-2])
+
 if __name__ == '__main__':
     unittest.main()
 

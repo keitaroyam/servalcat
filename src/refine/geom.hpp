@@ -739,10 +739,12 @@ struct Geometry {
     std::vector<occ_reporting_t> occs;
   };
   Geometry(gemmi::Structure& s, std::shared_ptr<RefineParams> params, const gemmi::EnerLib* ener_lib)
-    : st(s), bondindex(s.first_model()), ener_lib(ener_lib), target(params) {}
+    : st(s), bondindex(s.first_model()), ener_lib(ener_lib), target(params),
+      has_hydrogen(gemmi::has_hydrogen(s.first_model())) {}
   void load_topo(const gemmi::Topo& topo);
   void finalize_restraints(); // sort_restraints?
   void setup_hbtypes() {
+    has_hydrogen = gemmi::has_hydrogen(st.first_model());
     hbtypes.clear();
     for (auto& b : bonds)
       if (b.atoms[0]->is_hydrogen() != b.atoms[1]->is_hydrogen()) {
@@ -824,7 +826,7 @@ struct Geometry {
     } else
       vdw.set_image(m.image_idx, {});
     int d_1_2 = bondindex.graph_distance(*atom1, *atom2, vdw.same_asu());
-    if ((d_1_2 == 3 && in_same_plane(atom1, atom2)) ||
+    if ((d_1_2 == 3 && (in_same_plane(atom1, atom2) || in_same_6ring(atom1, atom2, vdw.same_asu()))) ||
         ((repulse_undefined_angles && d_1_2 == 2) ? angle_defined(atom1, atom2) : d_1_2 < 3)) {
       return;
     }
@@ -843,6 +845,34 @@ struct Geometry {
   bool in_same_plane(const gemmi::Atom *a1, const gemmi::Atom *a2) const {
     return std::binary_search(plane_pairs.begin(), plane_pairs.end(),
                               a1 < a2 ? std::make_pair(a1, a2) : std::make_pair(a2, a1));
+  }
+  bool in_same_6ring(const gemmi::Atom *a1, const gemmi::Atom *a2, bool same_image) const {
+    auto it1 = bondindex.index.find(a1->serial);
+    if (it1 == bondindex.index.end() || it1->second.size() < 2)
+      return false;
+    std::vector<std::pair<gemmi::BondIndex::AtomImage, gemmi::BondIndex::AtomImage>> bc_pairs;
+    for (const auto& b : it1->second) {
+      auto itb = bondindex.index.find(b.atom_serial);
+      if (itb == bondindex.index.end()) continue;
+      for (const auto& c_rel : itb->second) {
+        const gemmi::BondIndex::AtomImage c{c_rel.atom_serial,
+                                            b.same_image ? c_rel.same_image : !c_rel.same_image};
+        if (c.atom_serial == a1->serial && c.same_image) continue;
+        auto itc = bondindex.index.find(c.atom_serial);
+        if (itc == bondindex.index.end()) continue;
+        for (const auto& d_rel : itc->second) {
+          const bool d_same = c.same_image ? d_rel.same_image : !d_rel.same_image;
+          if (d_rel.atom_serial == a2->serial && d_same == same_image) {
+            for (const auto& prev : bc_pairs)
+              if (!(prev.first == b) && !(prev.second == c))
+                return true;
+            bc_pairs.emplace_back(b, c);
+            break;
+          }
+        }
+      }
+    }
+    return false;
   }
   static gemmi::Position apply_transform(const gemmi::UnitCell& cell, int sym_idx, const std::array<int, 3>& pbc_shift, const gemmi::Position &v) {
     gemmi::FTransform ft = sym_idx == 0 ? gemmi::FTransform() : cell.images[sym_idx-1];
@@ -888,6 +918,7 @@ struct Geometry {
   const gemmi::EnerLib* ener_lib = nullptr;
   std::map<int, std::string> chemtypes;
   std::map<int, char> hbtypes; // hydrogen bond types that override ener_lib
+  bool has_hydrogen = false;
   Reporting reporting;
   GeomTarget target;
 
@@ -899,10 +930,10 @@ struct Geometry {
   double hbond_dinc_ad   = -0.3; // VDWR INCR ADHB val
   double hbond_dinc_ah   = 0.1; // VDWR INCR AHHB val
   //double dinc_torsion    = -0.3; // not used? // // VDWR INCR TORS val
-  double dinc_torsion_o  = -0.1;
-  double dinc_torsion_n  = -0.1;
-  double dinc_torsion_c  = -0.15; // VDWR INCR TORS val (copied)
-  double dinc_torsion_all= -0.15; // VDWR INCR TORS val (copied)
+  double dinc_torsion_o  = -0.15;
+  double dinc_torsion_n  = -0.15;
+  double dinc_torsion_c  = -0.20;
+  double dinc_torsion_all= -0.20;
   double dinc_dummy      = -0.7; // VDWR INCR DUMM val
   double vdw_sdi_dummy   = 0.3; // VDWR SIGM DUMM val
   //double dvdw_cut_min    = 1.75; // no need? // VDWR VDWC val
@@ -1137,6 +1168,7 @@ inline void Geometry::finalize_restraints() {
         else
           plane_pairs.emplace_back(plane.atoms[j], plane.atoms[i]);
   std::sort(plane_pairs.begin(), plane_pairs.end());
+  has_hydrogen = gemmi::has_hydrogen(st.first_model());
 
   // no care needed for others?
 }
@@ -1149,9 +1181,8 @@ inline void Geometry::set_vdw_values(Geometry::Vdw &vdw, int d_1_2) const {
   for (int i = 0; i < 2; ++i) {
     const std::string& chem_type = chemtypes.at(vdw.atoms[i]->serial);
     const auto& libatom = ener_lib->atoms.at(chem_type);
-    vdw_rad[i] = std::min(max_vdw_radius,
-                          // XXX needs switch. check hydrogen is there?
-                          std::isnan(libatom.vdwh_radius) ? libatom.vdw_radius : libatom.vdwh_radius);
+    const bool use_vdwh = (d_1_2 != 3) && !has_hydrogen && !std::isnan(libatom.vdwh_radius);
+    vdw_rad[i] = std::min(max_vdw_radius, use_vdwh ? libatom.vdwh_radius : libatom.vdw_radius);
     ion_rad[i] = libatom.ion_radius;
     auto it = hbtypes.find(vdw.atoms[i]->serial);
     hb_type[i] = (it == hbtypes.end()) ? libatom.hb_type : it->second;
@@ -1239,6 +1270,7 @@ inline void Geometry::setup_nonbonded(bool skip_critical_dist,
                                       bool repulse_undefined_angles,
                                       gemmi::NeighborSearch *ns_ext) {
   if (!skip_critical_dist && ener_lib == nullptr) gemmi::fail("set ener_lib");
+  has_hydrogen = gemmi::has_hydrogen(st.first_model());
   // set hbtypes for hydrogen
   if (!skip_critical_dist && hbtypes.empty())
     setup_hbtypes();
@@ -1248,7 +1280,7 @@ inline void Geometry::setup_nonbonded(bool skip_critical_dist,
   if (ns_ext) {
     if (ns_ext->model != &st.first_model())
       gemmi::fail("NeighborSearch model mismatch in setup_nonbonded");
-    if (!ns_ext->include_h && gemmi::has_hydrogen(st.first_model()))
+    if (!ns_ext->include_h && has_hydrogen)
       gemmi::fail("NeighborSearch must include hydrogens in setup_nonbonded");
   }
   std::optional<gemmi::NeighborSearch> ns_local;
