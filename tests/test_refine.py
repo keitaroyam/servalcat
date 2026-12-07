@@ -792,6 +792,118 @@ refine:
             else:
                 self.assertGreater(st_f[-1]["cg"]["nnz_ll_nondiag"], 0)
 
+    def test_scale_shifts_and_cycle_table(self):
+        from servalcat.refine.refine import Refine, RefineConfig, OccGroupItem, OccGroupConstItem
+        import omegaconf
+
+        st = gemmi.Structure()
+        st.spacegroup_hm = "P 1"
+        st.cell = gemmi.UnitCell(20.0, 20.0, 20.0, 90.0, 90.0, 90.0)
+        st.setup_cell_images()
+        model = gemmi.Model(1)
+        chain = gemmi.Chain("A")
+        for idx in range(3):
+            res = gemmi.Residue()
+            res.name = "HOH"
+            res.seqid = gemmi.SeqId(idx + 1, " ")
+            atom = gemmi.Atom()
+            atom.name = "O"
+            atom.element = gemmi.Element("O")
+            atom.b_iso = 20.0
+            atom.aniso = gemmi.SMat33f(0.25, 0.25, 0.25, 0.0, 0.0, 0.0)
+            atom.occ = 0.5
+            atom.pos = gemmi.Position(3.0 * idx, 2.0, 2.0)
+            res.add_atom(atom)
+            chain.add_residue(res)
+        model.add_chain(chain)
+        st.add_model(model)
+        st.assign_serial_numbers()
+        st.setup_entities()
+
+        cfg = omegaconf.OmegaConf.structured(RefineConfig())
+        cfg.atom_selection["xyz"].include = ["*"]
+        cfg.atom_selection["adp"].include = ["*"]
+        cfg.atom_selection["occ"].include = ["*"]
+        cfg.occ_groups = [
+            OccGroupItem(id=1, selections=["//A/1/O"]),
+            OccGroupItem(id=2, selections=["//A/2/O"]),
+        ]
+        cfg.occ_group_constraints = [OccGroupConstItem(ids=[1, 2], complete=True)]
+
+        monlib = gemmi.MonLib()
+        topo = gemmi.prepare_topology(st, monlib)
+        params = RefineParams(st, refine_xyz=True, adp_mode=2, refine_occ=True, cfg=cfg)
+        geom = Geom(st, topo, monlib, params, cfg, unrestrained=True)
+        refiner = Refine(st, geom, cfg, params, unrestrained=True)
+
+        dx = numpy.zeros(params.n_params())
+        # Atom 0 xyz: [1, 1, 1] -> norm sqrt(3) > 0.8; Atom 1 xyz: [0.1, 0.2, 0.2] -> norm 0.3
+        dx[0:3] = [1.0, 1.0, 1.0]
+        dx[3:6] = [0.1, 0.2, 0.2]
+        # Atom 0 aniso B: traceless [60, -30, -30, 15, -10, 5]; Atom 1 aniso B: isotropic [45, 45, 45, 0, 0, 0]
+        b0 = numpy.array([60.0, -30.0, -30.0, 15.0, -10.0, 5.0])
+        dx[9:15] = b0
+        dx[15:21] = [45.0, 45.0, 45.0, 0.0, 0.0, 0.0]
+        # Coupled occ groups (atoms 0 & 1): +0.8, -0.8; uncoupled atom 2: +0.9
+        dx[27:30] = [0.8, -0.8, 0.9]
+
+        dx_cap = refiner.scale_shifts(dx, 1.0)
+        dx_half = refiner.scale_shifts(dx, 0.5)
+        self.assertTrue(numpy.allclose(dx_half, 0.5 * dx_cap))
+
+        # 1) 3D xyz direction preserved and norm == max_shift_xyz
+        self.assertAlmostEqual(numpy.linalg.norm(dx_cap[0:3]), refiner.max_shift_xyz, places=12)
+        self.assertTrue(numpy.allclose(dx_cap[0:3] / dx_cap[0], [1.0, 1.0, 1.0]))
+        self.assertTrue(numpy.allclose(dx_cap[3:6], [0.1, 0.2, 0.2]))
+
+        # 2) Aniso B tensor direction & zero-trace preserved, RMS principal shift == max_shift_b
+        b0_cap = dx_cap[9:15]
+        s0_cap = numpy.sqrt((b0_cap[0]**2 + b0_cap[1]**2 + b0_cap[2]**2 + 2 * (b0_cap[3]**2 + b0_cap[4]**2 + b0_cap[5]**2)) / 3.0)
+        self.assertAlmostEqual(s0_cap, refiner.max_shift_b, places=12)
+        self.assertAlmostEqual(b0_cap[0] + b0_cap[1] + b0_cap[2], 0.0, places=12)
+        self.assertTrue(numpy.allclose(b0_cap / numpy.linalg.norm(b0_cap), b0 / numpy.linalg.norm(b0)))
+        # Isotropic-like aniso tensor [45, 45, 45, 0, 0, 0] scales to [30, 30, 30, 0, 0, 0]
+        self.assertTrue(numpy.allclose(dx_cap[15:21], [30.0, 30.0, 30.0, 0.0, 0.0, 0.0]))
+
+        # 3) Coupled occ group sum preserved (dq_0 + dq_1 == 0) and capped at 0.5
+        self.assertAlmostEqual(dx_cap[27], 0.5, places=12)
+        self.assertAlmostEqual(dx_cap[28], -0.5, places=12)
+        self.assertAlmostEqual(dx_cap[29], 0.5, places=12)
+
+        # 4) Verify stats vs cycle table includes weight, max_xyz, max_B
+        mtzin = os.path.join(root, "5e5z", "5e5z.mtz.gz")
+        pdbin = os.path.join(root, "5e5z", "5e5z.pdb.gz")
+        sys.argv = ["", "refine_xtal_norefmac", "--model", pdbin, "--hklin", mtzin,
+                    "-s", "xray", "--labin", "I,SIGI,FREE", "--nbins", "5",
+                    "--ncycle", "2", "-o", "tbl_chk"]
+        main()
+        with open("tbl_chk.log") as f:
+            log_txt = f.read()
+        tbl_pos = log_txt.index("$TABLE: stats vs cycle :")
+        tbl_txt = log_txt[tbl_pos:]
+        self.assertIn(": Weight :", tbl_txt)
+        self.assertIn(": Max xyz shift :", tbl_txt)
+        self.assertIn(": Max B shift :", tbl_txt)
+        self.assertIn("weight", tbl_txt)
+        self.assertIn("max_dxyz", tbl_txt)
+        self.assertIn("max_dB", tbl_txt)
+        self.assertNotIn("min(dx)", log_txt)
+        with open("tbl_chk_stats.json") as f:
+            st_tbl = json.load(f)
+        json.dumps(st_tbl[-1]["step"], allow_nan=False)
+        for k in ("rms_dxyz", "max_dxyz", "rms_dB", "max_dB",
+                  "dg0_raw", "dg0_ll_full", "dg0_geom_full", "dg0_dxyz_full", "dg0_dB_full",
+                  "cos_cap_raw", "p99_dxyz_raw", "p99_dB_raw", "n_b_hit_min_full", "n_b_hit_min",
+                  "n_vdws_0", "n_vdws_full", "n_vdws_1"):
+            self.assertIn(k, st_tbl[-1]["step"])
+        self.assertAlmostEqual(
+            st_tbl[-1]["step"]["dg0_ll_full"] + st_tbl[-1]["step"]["dg0_geom_full"],
+            st_tbl[-1]["step"]["dg0_full"],
+            places=8,
+        )
+        self.assertLessEqual(st_tbl[-1]["step"]["rms_dxyz"], st_tbl[-1]["step"]["max_dxyz"] + 1e-12)
+        self.assertLessEqual(st_tbl[-1]["step"]["rms_dB"], st_tbl[-1]["step"]["max_dB"] + 1e-12)
+
 if __name__ == '__main__':
     unittest.main()
 

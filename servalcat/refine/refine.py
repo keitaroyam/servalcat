@@ -776,6 +776,11 @@ class GroupOccupancy:
 
 
 class Refine:
+    max_shift_xyz = 0.8
+    max_shift_b = 30.0
+    max_shift_occ = 0.5
+    max_shift_dfrac = 0.5
+
     def __init__(self, st, geom, cfg, refine_params, ll=None, unrestrained=False):
         assert geom is not None
         self.st = st # clone()?
@@ -794,11 +799,56 @@ class Refine:
         #if self.h_inherit_parent_adp:
         #    self.geom.set_h_parents()
         self.cfg = cfg
+        self._occ_const_clusters = self._build_occ_const_clusters()
         if self.cfg.write_trajectory:
             self.st_traj = self.st.clone()
             self.st_traj[-1].num = 0
         assert self.geom.group_occ.groups or self.params.n_params() > 0
     # __init__()
+
+    def _build_occ_const_clusters(self):
+        if not self.params.is_refined(Type.Q) or not self.params.occ_group_constraints:
+            return []
+        clusters = []
+        if self.cfg is not None and getattr(self.cfg, "occ_group_constraints", None):
+            atp_q = self.params.atom_to_param(Type.Q)
+            group_to_param = {}
+            for occ_gr in self.cfg.occ_groups:
+                p_idx = -1
+                for s in occ_gr.selections:
+                    for _, _, _, atom in iterate_selection(s, self.st):
+                        p = atp_q[atom.serial - 1]
+                        if p >= 0:
+                            p_idx = p
+                            break
+                    if p_idx >= 0:
+                        break
+                if p_idx >= 0:
+                    group_to_param[occ_gr.id] = p_idx
+            adj = {}
+            for con in self.cfg.occ_group_constraints:
+                ps = [group_to_param[gid] for gid in con.ids if gid in group_to_param]
+                for p in ps:
+                    adj.setdefault(p, set()).update(ps)
+            visited = set()
+            for p in adj:
+                if p in visited:
+                    continue
+                comp = []
+                stack = [p]
+                visited.add(p)
+                while stack:
+                    cur = stack.pop()
+                    comp.append(cur)
+                    for nxt in adj[cur]:
+                        if nxt not in visited:
+                            visited.add(nxt)
+                            stack.append(nxt)
+                if len(comp) > 1:
+                    clusters.append(numpy.array(sorted(comp), dtype=int))
+        if not clusters and self.params.n_refined_atoms(Type.Q) > 1:
+            clusters.append(numpy.arange(self.params.n_refined_atoms(Type.Q), dtype=int))
+        return clusters
     
     def print_weights(self): # TODO unfinished
         logger.writeln("Geometry weights")
@@ -817,87 +867,112 @@ class Refine:
             logger.writeln(" Occupancy restraints")
             logger.writeln("  weight: {}".format(self.geom.occr_w))
 
-    def scale_shifts(self, dx, scale):
+    def shift_stats(self, dx):
         def _fin(v):
             return float(v) if v is not None and numpy.isfinite(v) else None
-        shift_allow_high =  1.0
-        shift_allow_low  = -1.0
-        shift_max_allow_B = 30.0
-        shift_min_allow_B = -30.0
-        shift_max_allow_q = 0.5
-        shift_min_allow_q = -0.5
-        shift_max_allow_d = 0.5
-        shift_min_allow_d = -0.5
-        dx = scale * dx
+        out = {}
         dxx = dx[self.params.vec_selection(Type.X)]
-        dxb = dx[self.params.vec_selection(Type.B)]
-        dxq = dx[self.params.vec_selection(Type.Q)]
-        dxd = dx[self.params.vec_selection(Type.D)]
-        sstats = {}
         if len(dxx) > 0:
-            sstats["rms_dx_raw"] = _fin(numpy.sqrt(numpy.mean(dxx**2)))
-            sstats["max_abs_dx_raw"] = _fin(numpy.max(numpy.abs(dxx)))
-            sstats["n_clipped_x"] = int(numpy.sum((dxx > shift_allow_high) | (dxx < shift_allow_low)))
-            logger.writeln("min(dx) = {}".format(numpy.min(dxx)))
-            logger.writeln("max(dx) = {}".format(numpy.max(dxx)))
-            logger.writeln("mean(dx)= {}".format(numpy.mean(dxx)))
-            dxx[dxx > shift_allow_high] = shift_allow_high
-            dxx[dxx < shift_allow_low] = shift_allow_low
-            if self.prev_shift is not None:
-                cc = numpy.corrcoef(self.prev_shift[self.params.vec_selection(Type.X)], dxx)[0,1]
-                logger.writeln(f"cc_prev_dx = {cc}")
-                sstats["cc_prev_dx"] = _fin(cc)
-            else:
-                sstats["cc_prev_dx"] = None
+            r = numpy.linalg.norm(dxx.reshape(-1, 3), axis=1)
+            out["rms_dxyz"] = _fin(numpy.sqrt(numpy.mean(r**2)))
+            out["max_dxyz"] = _fin(numpy.max(r))
+        dxb = dx[self.params.vec_selection(Type.B)]
         if len(dxb) > 0:
-            sstats["rms_dB_raw"] = _fin(numpy.sqrt(numpy.mean(dxb**2)))
-            sstats["max_abs_dB_raw"] = _fin(numpy.max(numpy.abs(dxb)))
-            # TODO this is misleading in anisotropic case
-            logger.writeln("min(dB) = {}".format(numpy.min(dxb)))
-            logger.writeln("max(dB) = {}".format(numpy.max(dxb)))
-            logger.writeln("mean(dB)= {}".format(numpy.mean(dxb)))
-            if self.prev_shift is not None:
-                cc = numpy.corrcoef(self.prev_shift[self.params.vec_selection(Type.B)], dxb)[0,1]
-                logger.writeln(f"cc_prev_dB = {cc}")
-                sstats["cc_prev_dB"] = _fin(cc)
-            else:
-                sstats["cc_prev_dB"] = None
-            # FIXME we shouldn't apply eigen decomp to dxb
             if self.params.aniso:
-                n_clip_b = 0
-                for i in range(len(dxb)//6):
-                    j = i * 6
-                    a = numpy.array([[dxb[j],   dxb[j+3], dxb[j+4]],
-                                     [dxb[j+3], dxb[j+1], dxb[j+5]],
-                                     [dxb[j+4], dxb[j+5], dxb[j+2]]])
-                    v, Q = numpy.linalg.eigh(a)
-                    n_clip_b += int(numpy.sum((v > shift_max_allow_B) | (v < shift_min_allow_B)))
-                    v[v > shift_max_allow_B] = shift_max_allow_B
-                    v[v < shift_min_allow_B] = shift_min_allow_B
-                    a = Q.dot(numpy.diag(v)).dot(Q.T)
-                    dxb[j:j+6] = a[0,0], a[1,1], a[2,2], a[0,1], a[0,2], a[1,2]
-                sstats["n_clipped_B"] = n_clip_b
+                b6 = dxb.reshape(-1, 6)
+                s = numpy.sqrt((b6[:, 0]**2 + b6[:, 1]**2 + b6[:, 2]**2
+                                + 2.0 * (b6[:, 3]**2 + b6[:, 4]**2 + b6[:, 5]**2)) / 3.0)
             else:
-                sstats["n_clipped_B"] = int(numpy.sum((dxb > shift_max_allow_B) | (dxb < shift_min_allow_B)))
-                dxb[dxb > shift_max_allow_B] = shift_max_allow_B
-                dxb[dxb < shift_min_allow_B] = shift_min_allow_B
+                s = numpy.abs(dxb)
+            out["rms_dB"] = _fin(numpy.sqrt(numpy.mean(s**2)))
+            out["max_dB"] = _fin(numpy.max(s))
+        dxq = dx[self.params.vec_selection(Type.Q)]
         if len(dxq) > 0:
-            sstats["max_abs_dq_raw"] = _fin(numpy.max(numpy.abs(dxq)))
-            sstats["n_clipped_q"] = int(numpy.sum((dxq > shift_max_allow_q) | (dxq < shift_min_allow_q)))
-            logger.writeln("min(dq) = {}".format(numpy.min(dxq)))
-            logger.writeln("max(dq) = {}".format(numpy.max(dxq)))
-            logger.writeln("mean(dq)= {}".format(numpy.mean(dxq)))
-            dxq[dxq > shift_max_allow_q] = shift_max_allow_q
-            dxq[dxq < shift_min_allow_q] = shift_min_allow_q
+            q = numpy.abs(dxq)
+            out["rms_docc"] = _fin(numpy.sqrt(numpy.mean(q**2)))
+            out["max_docc"] = _fin(numpy.max(q))
+        dxd = dx[self.params.vec_selection(Type.D)]
         if len(dxd) > 0:
-            sstats["max_abs_dd_raw"] = _fin(numpy.max(numpy.abs(dxd)))
-            sstats["n_clipped_d"] = int(numpy.sum((dxd > shift_max_allow_d) | (dxd < shift_min_allow_d)))
-            logger.writeln("min(dd) = {}".format(numpy.min(dxd)))
-            logger.writeln("max(dd) = {}".format(numpy.max(dxd)))
-            logger.writeln("mean(dd)= {}".format(numpy.mean(dxd)))
-            dxd[dxd > shift_max_allow_d] = shift_max_allow_d
-            dxd[dxd < shift_min_allow_d] = shift_min_allow_d
+            d = numpy.abs(dxd)
+            out["rms_ddfrac"] = _fin(numpy.sqrt(numpy.mean(d**2)))
+            out["max_ddfrac"] = _fin(numpy.max(d))
+        return out
 
+    def scale_shifts(self, dx, scale=1.0):
+        def _fin(v):
+            return float(v) if v is not None and numpy.isfinite(v) else None
+        dx = numpy.array(dx, dtype=numpy.float64, copy=True)
+        raw = self.shift_stats(dx)
+        sstats = {f"{k}_raw": v for k, v in raw.items()}
+
+        dxx = dx[self.params.vec_selection(Type.X)]
+        if len(dxx) > 0:
+            dxx_3 = dxx.reshape(-1, 3)
+            r = numpy.linalg.norm(dxx_3, axis=1)
+            sstats["p99_dxyz_raw"] = _fin(numpy.percentile(r, 99))
+            imax_x = int(numpy.argmax(r))
+            atom_x = self.params.atoms[self.params.param_to_atom(Type.X)[imax_x]]
+            cra_x = self.geom.lookup.get(atom_x)
+            sstats["max_dxyz_atom_b"] = _fin(atom_x.b_iso)
+            sstats["max_dxyz_atom_occ"] = _fin(atom_x.occ)
+            sstats["max_dxyz_is_water"] = bool(cra_x.residue.is_water()) if cra_x is not None else False
+            over = r > self.max_shift_xyz
+            sstats["n_capped_dxyz"] = int(numpy.sum(over))
+            if sstats["n_capped_dxyz"] > 0:
+                dxx_3[over] *= (self.max_shift_xyz / r[over])[:, None]
+
+        dxb = dx[self.params.vec_selection(Type.B)]
+        if len(dxb) > 0:
+            if self.params.aniso:
+                b6 = dxb.reshape(-1, 6)
+                s = numpy.sqrt((b6[:, 0]**2 + b6[:, 1]**2 + b6[:, 2]**2
+                                + 2.0 * (b6[:, 3]**2 + b6[:, 4]**2 + b6[:, 5]**2)) / 3.0)
+                over = s > self.max_shift_b
+                sstats["n_capped_dB"] = int(numpy.sum(over))
+                if sstats["n_capped_dB"] > 0:
+                    b6[over] *= (self.max_shift_b / s[over])[:, None]
+            else:
+                s = numpy.abs(dxb)
+                over = s > self.max_shift_b
+                sstats["n_capped_dB"] = int(numpy.sum(over))
+                if sstats["n_capped_dB"] > 0:
+                    dxb[over] *= self.max_shift_b / s[over]
+            sstats["p99_dB_raw"] = _fin(numpy.percentile(s, 99))
+            imax_b = int(numpy.argmax(s))
+            atom_b = self.params.atoms[self.params.param_to_atom(Type.B)[imax_b]]
+            cra_b = self.geom.lookup.get(atom_b)
+            sstats["max_dB_atom_b"] = _fin(atom_b.b_iso)
+            sstats["max_dB_atom_occ"] = _fin(atom_b.occ)
+            sstats["max_dB_is_water"] = bool(cra_b.residue.is_water()) if cra_b is not None else False
+
+        dxq = dx[self.params.vec_selection(Type.Q)]
+        if len(dxq) > 0:
+            n_cap_q = 0
+            in_cluster = numpy.zeros(len(dxq), dtype=bool)
+            for cl in self._occ_const_clusters:
+                in_cluster[cl] = True
+                q_cl = numpy.abs(dxq[cl])
+                m = float(numpy.max(q_cl))
+                if m > self.max_shift_occ:
+                    n_cap_q += int(numpy.sum(q_cl > self.max_shift_occ))
+                    dxq[cl] *= self.max_shift_occ / m
+            q_rem = numpy.abs(dxq)
+            over = (~in_cluster) & (q_rem > self.max_shift_occ)
+            n_cap_q += int(numpy.sum(over))
+            if numpy.any(over):
+                dxq[over] *= self.max_shift_occ / q_rem[over]
+            sstats["n_capped_docc"] = n_cap_q
+
+        dxd = dx[self.params.vec_selection(Type.D)]
+        if len(dxd) > 0:
+            d = numpy.abs(dxd)
+            over = d > self.max_shift_dfrac
+            sstats["n_capped_ddfrac"] = int(numpy.sum(over))
+            if sstats["n_capped_ddfrac"] > 0:
+                dxd[over] *= self.max_shift_dfrac / d[over]
+
+        if scale != 1.0:
+            dx *= scale
         self._last_shift_stats = sstats
         return dx
 
@@ -1032,9 +1107,38 @@ class Refine:
                     ofs.write("{} {}\n".format(s, fval))
             quit()
 
-        grad0 = numpy.array(self.geom.geom.target.vn, copy=True)
-        if self.ll is not None:
-            grad0 += weight * numpy.array(self.ll.ll.vn)
+        n_vdws_0 = len(self.geom.geom.vdws)
+        grad_geom = numpy.array(self.geom.geom.target.vn, copy=True)
+        grad_ll = weight * numpy.array(self.ll.ll.vn) if self.ll is not None else None
+        grad0 = grad_geom + grad_ll if grad_ll is not None else grad_geom
+
+        dx_arr = numpy.asarray(dx, dtype=numpy.float64)
+        dg0_raw = _fin(-numpy.dot(grad0, dx_arr))
+        dx_capped = self.scale_shifts(dx_arr, 1.0)
+        raw_shift_stats = dict(self._last_shift_stats)
+        dg0_base = -float(numpy.dot(grad0, dx_capped))
+        fallback_uniform_cap = False
+        if dg0_base >= 0.0 and float(numpy.dot(grad0, dx_arr)) > 0.0:
+            fallback_uniform_cap = True
+            ratios = [1.0]
+            for rk, lim in (("max_dxyz_raw", self.max_shift_xyz),
+                            ("max_dB_raw", self.max_shift_b),
+                            ("max_docc_raw", self.max_shift_occ),
+                            ("max_ddfrac_raw", self.max_shift_dfrac)):
+                if raw_shift_stats.get(rk) and raw_shift_stats[rk] > lim:
+                    ratios.append(raw_shift_stats[rk] / lim)
+            dx_capped = dx_arr / max(ratios)
+            dg0_base = -float(numpy.dot(grad0, dx_capped))
+
+        ndx_raw = float(numpy.linalg.norm(dx_arr))
+        ndx_cap = float(numpy.linalg.norm(dx_capped))
+        cos_cap_raw = _fin(numpy.dot(dx_arr, dx_capped) / (ndx_raw * ndx_cap)) if (ndx_raw > 0 and ndx_cap > 0) else None
+        dg0_geom_full = _fin(-numpy.dot(grad_geom, dx_capped))
+        dg0_ll_full = _fin(-numpy.dot(grad_ll, dx_capped)) if grad_ll is not None else None
+        sel_x = self.params.vec_selection(Type.X)
+        sel_b = self.params.vec_selection(Type.B)
+        dg0_dxyz_full = _fin(-numpy.dot(grad0[sel_x], dx_capped[sel_x])) if len(dx_capped[sel_x]) > 0 else None
+        dg0_dB_full = _fin(-numpy.dot(grad0[sel_b], dx_capped[sel_b])) if len(dx_capped[sel_b]) > 0 else None
 
         t_ls0 = time.perf_counter()
         ret = True # success
@@ -1048,15 +1152,13 @@ class Refine:
         f1_full = None
         ll1_full = None
         geom1_full = None
-        dg0_full = None
-        full_shift_stats = {}
+        n_vdws_full = None
+        dg0_full = _fin(dg0_base)
 
         for i in range(3):
             shift_scale = 1 / 2**i
-            dx2 = self.scale_shifts(dx, shift_scale)
-            if i == 0:
-                full_shift_stats = dict(self._last_shift_stats)
-            dg0 = -float(numpy.dot(grad0, dx2))
+            dx2 = shift_scale * dx_capped
+            dg0 = shift_scale * dg0_base
             self.set_x(x0 - dx2)
             f1 = self.calc_target(weight, target_only=True)
             ll1, geom1 = self._last_target_parts
@@ -1065,7 +1167,7 @@ class Refine:
                 f1_full = _fin(f1)
                 ll1_full = _fin(ll1)
                 geom1_full = _fin(geom1)
-                dg0_full = _fin(dg0)
+                n_vdws_full = int(len(self.geom.geom.vdws))
             logger.writeln("f1, {}= {:.4e}".format(i, f1))
             if i == 0 and self.ll is not None and dg0 < 0 and f1 < f0 and (f1 - f0) > 0.30 * dg0:
                 denom = 2.0 * (f1 - f0 - dg0)
@@ -1073,7 +1175,7 @@ class Refine:
                     quad_interp_tried = True
                     alpha_q = float(numpy.clip(-dg0 / denom, 0.25, 0.75))
                     alpha_q_val = _fin(alpha_q)
-                    dx_q = self.scale_shifts(dx, alpha_q)
+                    dx_q = alpha_q * dx_capped
                     self.set_x(x0 - dx_q)
                     fq = self.calc_target(weight, target_only=True)
                     ll_q, geom_q = self._last_target_parts
@@ -1098,6 +1200,51 @@ class Refine:
             #self.set_x(x0) # Refmac accepts it even when function increases
 
         cg_info["time_linesearch_sec"] = round(time.perf_counter() - t_ls0, 6)
+        acc_shift_stats = self.shift_stats(dx2)
+        prev_cc_stats = {}
+        if len(dx2[sel_x]) > 0:
+            if self.prev_shift is not None:
+                u, v = self.prev_shift[sel_x], dx2[sel_x]
+                nu, nv = numpy.linalg.norm(u), numpy.linalg.norm(v)
+                prev_cc_stats["cc_prev_dxyz"] = _fin(numpy.dot(u, v) / (nu * nv)) if (nu > 0 and nv > 0) else None
+            else:
+                prev_cc_stats["cc_prev_dxyz"] = None
+        min_b_stats = {}
+        if len(dx2[sel_b]) > 0:
+            def _count_min_b(b_new_vec, min_b=0.5):
+                if self.params.aniso:
+                    b6 = b_new_vec.reshape(-1, 6)
+                    m = numpy.empty((len(b6), 3, 3), dtype=numpy.float64)
+                    m[:, 0, 0], m[:, 1, 1], m[:, 2, 2] = b6[:, 0], b6[:, 1], b6[:, 2]
+                    m[:, 0, 1] = m[:, 1, 0] = b6[:, 3]
+                    m[:, 0, 2] = m[:, 2, 0] = b6[:, 4]
+                    m[:, 1, 2] = m[:, 2, 1] = b6[:, 5]
+                    return int(numpy.sum(numpy.linalg.eigvalsh(m)[:, 0] < min_b))
+                return int(numpy.sum(b_new_vec < min_b))
+            min_b_stats["n_b_hit_min_full"] = _count_min_b(x0[sel_b] - dx_capped[sel_b])
+            min_b_stats["n_b_hit_min"] = _count_min_b(x0[sel_b] - dx2[sel_b])
+            if self.prev_shift is not None:
+                u, v = self.prev_shift[sel_b], dx2[sel_b]
+                if self.params.aniso:
+                    w6 = numpy.tile([1.0, 1.0, 1.0, 2.0, 2.0, 2.0], len(u) // 6)
+                    nu = numpy.sqrt(numpy.sum(w6 * u * u))
+                    nv = numpy.sqrt(numpy.sum(w6 * v * v))
+                    prev_cc_stats["cc_prev_dB"] = _fin(numpy.sum(w6 * u * v) / (nu * nv)) if (nu > 0 and nv > 0) else None
+                else:
+                    nu, nv = numpy.linalg.norm(u), numpy.linalg.norm(v)
+                    prev_cc_stats["cc_prev_dB"] = _fin(numpy.dot(u, v) / (nu * nv)) if (nu > 0 and nv > 0) else None
+            else:
+                prev_cc_stats["cc_prev_dB"] = None
+
+        for tag in ("dxyz", "dB", "docc", "ddfrac"):
+            if f"rms_{tag}" in acc_shift_stats:
+                ncap = raw_shift_stats.get(f"n_capped_{tag}", 0)
+                extra = f" (raw max= {raw_shift_stats[f'max_{tag}_raw']:.4f}, capped= {ncap})" if ncap > 0 else ""
+                logger.writeln(
+                    f"shift {tag:6s}: rms= {acc_shift_stats[f'rms_{tag}']:.4f} "
+                    f"max= {acc_shift_stats[f'max_{tag}']:.4f}{extra}"
+                )
+
         actual_over_pred_full = (
             _fin((f1_full - f0) / dg0_full)
             if (f1_full is not None and dg0_full is not None and dg0_full != 0.0)
@@ -1113,8 +1260,18 @@ class Refine:
             "geom0": _fin(geom0),
             "geom1_full": geom1_full,
             "geom1": _fin(geom1),
+            "dg0_raw": dg0_raw,
             "dg0_full": dg0_full,
+            "dg0_ll_full": dg0_ll_full,
+            "dg0_geom_full": dg0_geom_full,
+            "dg0_dxyz_full": dg0_dxyz_full,
+            "dg0_dB_full": dg0_dB_full,
+            "cos_cap_raw": cos_cap_raw,
+            "fallback_uniform_cap": bool(fallback_uniform_cap),
             "actual_over_pred_full": actual_over_pred_full,
+            "n_vdws_0": int(n_vdws_0),
+            "n_vdws_full": n_vdws_full,
+            "n_vdws_1": int(len(self.geom.geom.vdws)),
             "shift_scale": float(shift_scale),
             "backtracked": bool(shift_scale < 1.0 or not ret),
             "n_backtrack": int(n_backtrack),
@@ -1123,7 +1280,10 @@ class Refine:
             "alpha_q": alpha_q_val,
             "fq": fq_val,
             "n_target_evals": int(n_target_evals),
-            **full_shift_stats,
+            **acc_shift_stats,
+            **raw_shift_stats,
+            **min_b_stats,
+            **prev_cc_stats,
         }
         self._last_cycle_stats = {"step": step_info, "cg": cg_info}
         self.prev_shift = dx2
@@ -1289,7 +1449,8 @@ class Refine:
                                            float_format="{:.4f}".format)
             logger.writeln(lstr)
             
-        data_keys, geom_keys = {}, {} # use dict to preserve order
+        data_keys, geom_keys, shift_keys = {}, {}, {} # use dict to preserve order
+        has_weight = False
         tmp = []
         for d in stats:
             x = {"Ncyc": d["Ncyc"]}
@@ -1304,6 +1465,14 @@ class Refine:
                     if k in d["geom"]["summary"] and n in d["geom"]["summary"][k]:
                         x[l] = d["geom"]["summary"][k].get(n)
                         geom_keys[l] = None
+            if self.ll is not None and "weight" in d:
+                x["weight"] = d["weight"]
+                has_weight = True
+            if "step" in d:
+                for k in ("max_dxyz", "max_dB", "max_docc", "max_ddfrac"):
+                    if k in d["step"]:
+                        x[k] = d["step"][k]
+                        shift_keys[k] = None
             tmp.append(x)
         df = pandas.DataFrame(tmp)
         forplot = []
@@ -1325,6 +1494,17 @@ class Refine:
         z_keys = [x for x in geom_keys if x.startswith("z")]
         if z_keys:
             forplot.append(["Geometry Z", ["Ncyc"] + z_keys])
+        if has_weight:
+            forplot.append(["Weight", ["Ncyc", "weight"]])
+        if "max_dxyz" in shift_keys:
+            forplot.append(["Max xyz shift", ["Ncyc", "max_dxyz"]])
+        if "max_dB" in shift_keys:
+            forplot.append(["Max B shift", ["Ncyc", "max_dB"]])
+        occ_dfrac_keys = [k for k in ("max_docc", "max_ddfrac") if k in shift_keys]
+        if len(occ_dfrac_keys) == 2:
+            forplot.append(["Max occ/dfrac shift", ["Ncyc"] + occ_dfrac_keys])
+        elif occ_dfrac_keys:
+            forplot.append([f"Max {occ_dfrac_keys[0][5:]} shift", ["Ncyc"] + occ_dfrac_keys])
 
         lstr = utils.make_loggraph_str(df, "stats vs cycle", forplot,
                                        float_format="{:.4f}".format)
