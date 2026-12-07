@@ -131,8 +131,8 @@ def parse_args(arg_list):
 # parse_args()
 
 def default_target_bond_rmsz_range(d_min):
-    z_target = float(numpy.clip(1.25 - 0.30 * float(d_min), 0.42, 0.90))
-    return [round(max(0.35, z_target - 0.15), 4), round(min(1.00, z_target + 0.15), 4)]
+    z_target = float(numpy.clip(1.25 - 0.30 * float(d_min), 0.50, 0.90))
+    return [round(max(0.30, z_target - 0.20), 4), round(min(1.10, z_target + 0.20), 4)]
 # default_target_bond_rmsz_range()
 
 def calc_opa_weight(n_obs, n_atoms_xyz):

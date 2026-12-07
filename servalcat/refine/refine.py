@@ -1326,6 +1326,9 @@ class Refine:
         if stats_json_out:
             write_stats_json_safe(stats, stats_json_out)
         occ_refine_flag = self.ll is not None and self.geom.group_occ.groups and self.geom.group_occ.ncycle > 0
+        z_bond_floor_est = 0.0
+        z_ang_floor_est = 0.0
+        z_bond_ceil_est = float("inf")
 
         for i in range(ncycles):
             logger.writeln("\n====== CYCLE {:2d} ======\n".format(i+1))
@@ -1380,39 +1383,84 @@ class Refine:
                 rmsz0 = float(gsum0["Bond distances, non H"])
                 w_prev = weight
                 z_low, z_high = float(weight_adjust_bond_rmsz_range[0]), float(weight_adjust_bond_rmsz_range[1])
-                z_mid = 0.5 * (z_low + z_high)
                 rmsz_ang = None
-                over_ang = 0.0
-                over_ang0 = 0.0
+                rmsz_ang0 = None
                 if (weight_adjust_max_angle_rmsz is not None and weight_adjust_max_angle_rmsz > 0 and
                     "Bond angles, non H" in gsum.index and "Bond angles, non H" in gsum0.index):
                     rmsz_ang = float(gsum["Bond angles, non H"])
                     rmsz_ang0 = float(gsum0["Bond angles, non H"])
-                    over_ang = rmsz_ang / float(weight_adjust_max_angle_rmsz)
-                    over_ang0 = rmsz_ang0 / float(weight_adjust_max_angle_rmsz)
-                if (z_high > 0 and rmsz > z_high) or over_ang > 1.0:
-                    # Skip cutting weight only if geometry is already relaxing rapidly (>15%/cycle, e.g. from --randomize).
-                    # Damped proportional step using empirical elasticity d(ln bond_rmsZ)/d(ln w) ~ 0.62 (0.35 for angle).
+
+                # Estimate geometry floor / data ceiling from the two-point response to the preceding weight change
+                w_prev_cyc = stats[-2].get("weight")
+                step_scale = float(stats[-1].get("shift_scale", 1.0))
+                if w_prev_cyc is not None and w_prev_cyc > 0 and weight > 0 and step_scale >= 0.25:
+                    eff_exp = min(1.0, step_scale)
+                    if weight < 0.98 * w_prev_cyc:
+                        r_pow = float((weight / w_prev_cyc) ** (0.80 * eff_exp))
+                        if r_pow < 0.995:
+                            num = rmsz * rmsz - r_pow * (rmsz0 * rmsz0)
+                            if num > 0.0:
+                                z_fl = float(numpy.sqrt(num / (1.0 - r_pow)))
+                                z_bond_floor_est = min(z_fl, rmsz, rmsz0)
+                            else:
+                                z_bond_floor_est = 0.0
+                        if rmsz_ang is not None:
+                            r_pow_a = float((weight / w_prev_cyc) ** (0.50 * eff_exp))
+                            if r_pow_a < 0.995:
+                                num_a = rmsz_ang * rmsz_ang - r_pow_a * (rmsz_ang0 * rmsz_ang0)
+                                if num_a > 0.0:
+                                    za_fl = float(numpy.sqrt(num_a / (1.0 - r_pow_a)))
+                                    z_ang_floor_est = min(za_fl, rmsz_ang, rmsz_ang0)
+                                else:
+                                    z_ang_floor_est = 0.0
+                    elif weight > 1.02 * w_prev_cyc and rmsz < z_low:
+                        r_up = float((weight / w_prev_cyc) ** (0.08 * eff_exp))
+                        if rmsz <= rmsz0 * r_up:
+                            z_bond_ceil_est = min(z_bond_ceil_est, max(rmsz, rmsz0))
+
+                z_high_cap = max(2.5, 1.5 * z_high) if z_high > 0 else 0.0
+                z_high_eff = max(z_high, min(z_high_cap, 1.15 * z_bond_floor_est)) if z_high > 0 else 0.0
+                z_low_eff = min(z_low, max(0.05, 0.95 * z_bond_ceil_est))
+                if z_high_eff > 0 and z_low_eff >= z_high_eff:
+                    z_low_eff = max(0.05, 0.75 * z_high_eff)
+                z_mid_eff = 0.5 * (z_low_eff + z_high_eff) if z_high_eff > 0 else z_low_eff
+
+                over_ang = 0.0
+                over_ang0 = 0.0
+                if rmsz_ang is not None:
+                    ang_max_base = float(weight_adjust_max_angle_rmsz)
+                    ang_max_eff = max(ang_max_base, min(max(2.5, 1.5 * ang_max_base), 1.15 * z_ang_floor_est))
+                    over_ang = rmsz_ang / ang_max_eff
+                    over_ang0 = rmsz_ang0 / ang_max_eff
+
+                if (z_high_eff > 0 and rmsz > z_high_eff) or over_ang > 1.0:
+                    # Skip cutting weight if geometry is already relaxing rapidly (>15%/cycle, e.g. from --randomize),
+                    # or if the current cycle barely moved after an immediately preceding weight cut.
+                    recently_cut_stalled = (w_prev_cyc is not None and weight < 0.98 * w_prev_cyc and step_scale < 0.25)
                     fac = 1.0
-                    if z_high > 0 and rmsz > z_high and rmsz >= 0.85 * rmsz0:
-                        z_goal_hi = 0.5 * (z_mid + z_high)
-                        fac = min(fac, float((z_goal_hi / rmsz) ** 1.15))
-                    if over_ang > 1.0 and over_ang >= 0.85 * over_ang0:
-                        fac = min(fac, float((0.95 / over_ang) ** 1.30))
+                    if not recently_cut_stalled:
+                        if z_high_eff > 0 and rmsz > z_high_eff and rmsz >= 0.85 * rmsz0:
+                            z_goal_hi = max(0.5 * (z_mid_eff + z_high_eff), 0.5 * (z_bond_floor_est + z_high_eff))
+                            fac = min(fac, float((z_goal_hi / rmsz) ** 1.15))
+                        if over_ang > 1.0 and over_ang >= 0.85 * over_ang0:
+                            fac = min(fac, float((0.95 / over_ang) ** 1.30))
                     if fac < 1.0:
                         weight *= float(numpy.clip(fac, 0.50, 1.0 / 1.08))
-                elif rmsz > 1.5 * rmsz0:
+                elif rmsz > 1.5 * rmsz0 and (z_high_eff <= 0 or rmsz > z_mid_eff):
                     weight /= 1.1
-                elif rmsz < z_low and rmsz0 < z_low and over_ang <= 0.90:
-                    z_goal_lo = 0.5 * (z_mid + z_low)
-                    if rmsz * (rmsz / max(rmsz0, 0.05)) < z_goal_lo:
-                        fac = float(numpy.clip((z_goal_lo / max(rmsz, 0.05)) ** 1.15, 1.08, 1.75))
-                        weight *= fac
+                elif rmsz < z_low_eff and rmsz0 < z_low_eff and over_ang <= 0.90:
+                    recently_up_stalled = (w_prev_cyc is not None and weight > 1.02 * w_prev_cyc and step_scale < 0.25)
+                    if not recently_up_stalled:
+                        z_goal_lo = 0.5 * (z_mid_eff + z_low_eff)
+                        if rmsz * (rmsz / max(rmsz0, 0.05)) < z_goal_lo:
+                            fac = float(numpy.clip((z_goal_lo / max(rmsz, 0.05)) ** 1.15, 1.08, 1.75))
+                            weight *= fac
                 if weight != w_prev:
                     ang_msg = f", angle_rmsZ= {rmsz_ang:.3f}" if rmsz_ang is not None else ""
+                    floor_msg = f", bond_floor_est= {z_bond_floor_est:.3f}" if z_bond_floor_est > 0 else ""
                     logger.writeln(
                         f"Adjusting weight: {w_prev:.4e} -> {weight:.4e} "
-                        f"(bond_rmsZ= {rmsz:.3f}{ang_msg})"
+                        f"(bond_rmsZ= {rmsz:.3f}{ang_msg}{floor_msg})"
                     )
             if self.st_traj is not None:
                 self.st_traj.add_model(self.st[0])
