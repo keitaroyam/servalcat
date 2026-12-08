@@ -926,6 +926,8 @@ def cif2cart_matrix(cell):
 # cif2cart_matrix()
 
 def cx_to_mx(ss): #SmallStructure to Structure
+    if ss.spacegroup is None:
+        raise RuntimeError("Space group could not be determined from symmetry operations or symbol")
     st = gemmi.Structure()
     st.spacegroup_hm = ss.spacegroup.xhm()
     st.cell = ss.cell
@@ -940,6 +942,8 @@ def cx_to_mx(ss): #SmallStructure to Structure
         st[-1][-1][-1].add_atom(gemmi.Atom())
         a = st[-1][-1][-1][-1]
         a.name = site.label
+        if 1 <= site.disorder_group <= 26:
+            a.altloc = chr(ord("A") + site.disorder_group - 1)
         a.aniso = gemmi.SMat33f(*site.aniso.transformed_by(cif2cart).elements_pdb())
         a.b_iso = site.u_iso * u_to_b
         #a.charge = ?

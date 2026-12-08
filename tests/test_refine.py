@@ -1039,6 +1039,206 @@ refine:
         self.assertGreater(weights_fl[-1], 0.8)
         self.assertEqual(weights_fl[-1], weights_fl[-2])
 
+    def test_small_molecule_cod_fixes(self):
+        from servalcat.refine import xtal as refine_xtal_mod
+        from servalcat.refine.refine import Geom, Refine, RefineConfig, RefineParams
+        from servalcat.xtal import french_wilson, sigmaa
+        import omegaconf
+
+        # 1) Cold sub-atomic crystal (B ~ 0.14 A^2 < old 0.50 floor): bit-exact set_x roundtrip & zero-step FC continuity
+        rng = numpy.random.default_rng(11)
+        st = gemmi.Structure()
+        st.spacegroup_hm = "P -1"
+        st.cell = gemmi.UnitCell(7.5, 8.2, 9.1, 85.0, 94.0, 102.0)
+        st.setup_cell_images()
+        model = gemmi.Model(1)
+        chain = gemmi.Chain("A")
+        res = gemmi.Residue()
+        res.name = "00"
+        res.seqid = gemmi.SeqId(1, " ")
+        for name, el, pos in [
+            ("C1", "C", (1.40, 2.10, 2.80)),
+            ("N2", "N", (2.78, 2.22, 2.95)),
+            ("O3", "O", (3.45, 3.35, 2.75)),
+            ("C4", "C", (0.65, 3.28, 3.05)),
+        ]:
+            a = gemmi.Atom()
+            a.name = name
+            a.element = gemmi.Element(el)
+            a.pos = gemmi.Position(*pos)
+            u = 0.14 * utils.model.b_to_u
+            a.aniso = gemmi.SMat33f(u * 0.88, u * 1.00, u * 1.12, u * 0.03, -u * 0.02, u * 0.01)
+            a.b_iso = a.aniso.trace() / 3.0 * utils.model.u_to_b
+            a.occ = 1.0
+            res.add_atom(a)
+        chain.add_residue(res)
+        model.add_chain(chain)
+        st.add_model(model)
+        st.assign_serial_numbers()
+
+        cfg = omegaconf.OmegaConf.structured(RefineConfig())
+        self.assertAlmostEqual(cfg.min_b, 0.05)
+        params = RefineParams(st, refine_xyz=True, adp_mode=2, cfg=cfg, exclude_h_ll=False)
+        aniso_before = [tuple(a.aniso.elements_pdb()) for a in params.atoms]
+        params.set_x(params.get_x(), min_b=cfg.min_b)
+        self.assertEqual(aniso_before, [tuple(a.aniso.elements_pdb()) for a in params.atoms])
+
+        sg = st.find_spacegroup()
+        hkls = gemmi.make_miller_array(st.cell, sg, 0.60)
+        hkldata = utils.hkl.HklData(st.cell, sg, pandas.DataFrame(hkls, columns=["H", "K", "L"]))
+        hkldata.calc_centric()
+        hkldata.calc_epsilon()
+        fc_true = utils.model.calc_fc_fft(st, 0.60 - 1e-6, source="xray", mott_bethe=False, miller_array=hkls)
+        i_true = numpy.abs(fc_true) ** 2
+        sig_i = numpy.maximum(0.05, 0.01 * i_true)
+        hkldata.df["I"] = i_true + rng.normal(0, sig_i)
+        hkldata.df["SIGI"] = sig_i
+        hkldata.df["llweight"] = 1.0
+        hkldata.df["robustweight"] = 1.0
+        hkldata.setup_binning(5, "ml")
+        hkldata.setup_binning(5, "stat")
+        hkldata.setup_centric_and_selections("ml", "I", 0)
+        hkldata.setup_centric_and_selections("stat", "I", 0)
+
+        geom = Geom(st, None, gemmi.MonLib(), params, cfg, unrestrained=True)
+        ll_obj = refine_xtal_mod.LL_Xtal(
+            hkldata, 0, st, gemmi.MonLib(), source="xray",
+            use_solvent=1, use_in_est="all", use_in_target="all", is_int=True, fisher="nondiag"
+        )
+        refiner = Refine(st, geom, cfg, params, ll=ll_obj, unrestrained=True)
+        refiner.update_neighbor_search()
+        geom.setup_nonbonded(ns=refiner.ns)
+        geom.setup_target()
+        ll_obj.update_fc()
+        ll_obj.overall_scale(min_b=cfg.min_b)
+        ll_obj.update_ml_params()
+        ll_obj.prepare_target()
+        f0 = refiner.calc_target(1.0, target_only=True)
+        refiner.set_x(refiner.get_x())
+        self.assertAlmostEqual(f0, refiner.calc_target(1.0, target_only=True), delta=max(0.1, 1e-8 * abs(f0)))
+
+        # 2) Superstructure S0 Parseval floor & missing-wedge b_aniso exponent bound
+        is_main = rng.random(len(hkldata.df)) < 0.15
+        hkl_sup = hkldata.copy()
+        i_sup = numpy.where(is_main, rng.exponential(12000.0, len(hkl_sup.df)), rng.exponential(1.0, len(hkl_sup.df)))
+        s_sup = numpy.where(is_main, 150.0, 0.2)
+        hkl_sup.df["I"] = i_sup + rng.normal(0, s_sup)
+        hkl_sup.df["SIGI"] = s_sup
+        hkl_sup.setup_binning(5, "ml")
+        B_sup = french_wilson.determine_Sigma_and_aniso(hkl_sup)
+        self.assertTrue(numpy.all(hkl_sup.binned_df["ml"]["S0"].to_numpy() > 250.0))
+        french_wilson.french_wilson(hkl_sup, B_sup, labout=["FP", "SIGFP"])
+        sel_str = is_main & (i_sup > 3000)
+        self.assertLess(
+            numpy.median(numpy.abs(hkl_sup.df["FP"].to_numpy()[sel_str] - numpy.sqrt(hkl_sup.df["I"].to_numpy()[sel_str]))
+                         / numpy.sqrt(hkl_sup.df["I"].to_numpy()[sel_str])),
+            0.05,
+        )
+
+        # 3) smCIF (0,0,0) removal & cx_to_mx disorder_group -> altloc + missing spacegroup guard
+        with open("sm_000.cif", "w") as f:
+            f.write("data_t\n_cell_length_a 10\n_cell_length_b 10\n_cell_length_c 10\n"
+                    "_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\n"
+                    "loop_\n_space_group_symop_operation_xyz\n'x,y,z'\n'-x,-y,-z'\n"
+                    "loop_\n_refln_index_h\n_refln_index_k\n_refln_index_l\n"
+                    "_refln_F_squared_meas\n_refln_F_squared_sigma\n"
+                    "0 0 0 99999 10\n1 0 0 120 2\n0 1 0 95 2\n1 1 1 80 1.5\n")
+        mtz_sm = utils.fileio.read_smcif_hkl("sm_000.cif")
+        self.assertFalse(numpy.any(numpy.all(mtz_sm.make_miller_array() == 0, axis=1)))
+
+        ss_bad = gemmi.SmallStructure()
+        ss_bad.cell = gemmi.UnitCell(10, 10, 10, 90, 90, 90)
+        with self.assertRaises(RuntimeError):
+            utils.model.cx_to_mx(ss_bad)
+
+        ss = gemmi.SmallStructure()
+        ss.cell = gemmi.UnitCell(10, 10, 10, 90, 90, 90)
+        ss.spacegroup_hm = "P -1"
+        ss.determine_and_set_spacegroup("2")
+        for label, dg, frac in [("C0", 0, (0.2, 0.2, 0.2)), ("C1A", 1, (0.33, 0.2, 0.2)), ("C1B", 2, (0.33, 0.24, 0.2))]:
+            site = gemmi.SmallStructure.Site()
+            site.label = label
+            site.element = gemmi.Element("C")
+            site.disorder_group = dg
+            site.fract = gemmi.Fractional(*frac)
+            site.occ = 1.0 if dg == 0 else 0.5
+            site.u_iso = 0.03
+            ss.add_site(site)
+        st_mx = utils.model.cx_to_mx(ss)
+        self.assertEqual([a.altloc for a in st_mx[0][0][0]], ["\0", "A", "B"])
+        st_mx.setup_cell_images()
+        st_mx.assign_serial_numbers()
+        p_mx = RefineParams(st_mx, refine_xyz=True, adp_mode=1, cfg=cfg)
+        g_mx = Geom(st_mx, None, gemmi.MonLib(), p_mx, cfg, unrestrained=True)
+        g_mx.setup_nonbonded()
+        pairs = {tuple(sorted((v.atoms[0].name, v.atoms[1].name))) for v in g_mx.geom.vdws if v.same_asu()}
+        self.assertIn(("C0", "C1A"), pairs)
+        self.assertIn(("C0", "C1B"), pairs)
+        self.assertNotIn(("C1A", "C1B"), pairs)
+
+        # 4) Small-molecule file reading: hklin must never be overwritten by embedded HKL in xyzin
+        cif_biotin = os.path.join(root, "biotin", "biotin_talos.cif")
+        hkl_biotin = os.path.join(root, "biotin", "biotin_talos.hkl")
+        with open(hkl_biotin) as fh:
+            hkl_lines = [l for l in fh if l.strip() and not l.startswith(";")][:12]
+        with open("sub_12.hkl", "w") as fh:
+            fh.writelines(hkl_lines)
+        hkldata_sub, st_sub, *_ = sigmaa.process_input(
+            hklin="sub_12.hkl", labin=None, n_bins_ml=1, free=None, xyzin=cif_biotin
+        )
+        self.assertLessEqual(int(hkldata_sub.df["I"].notna().sum()), 12)
+        self.assertGreater(st_sub[0].count_atom_sites(), 10)
+        for pair in (["sub_12.hkl", cif_biotin], [cif_biotin, "sub_12.hkl"]):
+            _, mtz_pair = utils.fileio.read_small_molecule_files(pair)
+            self.assertLessEqual(len(mtz_pair.array), 12)
+
+        cif_header = (
+            "_cell_length_a 10\n_cell_length_b 10\n_cell_length_c 10\n"
+            "_cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 90\n"
+            "loop_\n_space_group_symop_operation_xyz\n'x,y,z'\n'-x,-y,-z'\n"
+        )
+        with open("model_with_hkl.cif", "w") as f:
+            f.write(
+                "data_a\n" + cif_header +
+                "_diffrn_radiation_wavelength 0.71073\n"
+                "loop_\n_atom_site_label\n_atom_site_type_symbol\n"
+                "_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n_atom_site_U_iso_or_equiv\n"
+                "C1 C 0.1 0.2 0.3 0.03\nO1 O 0.4 0.2 0.3 0.03\n"
+                "loop_\n_refln_index_h\n_refln_index_k\n_refln_index_l\n"
+                "_refln_F_squared_meas\n_refln_F_squared_sigma\n"
+                "1 0 0 100 2\n0 1 0 110 2\n0 0 1 120 2\n"
+            )
+        with open("data_with_coords.cif", "w") as f:
+            f.write(
+                "data_b\n" + cif_header +
+                "_diffrn_radiation_wavelength 1.54178\n"
+                "_shelx_res_file ?\n_shelx_hkl_file ?\n"
+                "loop_\n_atom_site_label\n_atom_site_type_symbol\n"
+                "_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n_atom_site_U_iso_or_equiv\n"
+                "S1 S 0.5 0.5 0.5 0.04\n"
+                "loop_\n_refln_index_h\n_refln_index_k\n_refln_index_l\n"
+                "_refln_F_squared_meas\n_refln_F_squared_sigma\n"
+                "1 0 0 5000 10\n0 1 0 5100 10\n0 0 1 5200 10\n1 1 1 5300 10\n"
+            )
+        with open("coord_only.cif", "w") as f:
+            f.write(
+                "data_c\n" + cif_header +
+                "loop_\n_atom_site_label\n_atom_site_type_symbol\n"
+                "_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n_atom_site_U_iso_or_equiv\n"
+                "C1 C 0.1 0.2 0.3 0.03\n"
+            )
+        hkldata_ab, st_ab, *_ = sigmaa.process_input(
+            hklin="data_with_coords.cif", labin=None, n_bins_ml=1, free=None, xyzin="model_with_hkl.cif"
+        )
+        self.assertEqual([a.name for a in st_ab[0][0][0]], ["C1", "O1"])
+        self.assertEqual(int(hkldata_ab.df["I"].notna().sum()), 4)
+        self.assertGreater(float(hkldata_ab.df["I"].dropna().mean()), 4000.0)
+        self.assertAlmostEqual(hkldata_ab.wavelength, 1.54178, places=5)
+        with self.assertRaises(RuntimeError):
+            sigmaa.process_input(
+                hklin="coord_only.cif", labin=None, n_bins_ml=1, free=None, xyzin=cif_biotin
+            )
+
 if __name__ == '__main__':
     unittest.main()
 

@@ -1806,10 +1806,9 @@ def process_input(hklin, labin, n_bins_ml, free, xyzin=None, d_max=None, d_min=N
         if st is None and xyzin is not None:
             st = utils.fileio.read_structure(xyzin)
     else:
-        assert not st
-        st, mtz = utils.fileio.read_small_molecule_files([hklin, xyzin])
-        if None in (st, mtz):
-            raise SystemExit("Failed to read small molecule file(s)")
+        st, mtz = utils.fileio.read_small_molecule_files(hklin=hklin, xyzin=xyzin)
+        if mtz is None or (xyzin is not None and st is None):
+            raise RuntimeError("Failed to read small molecule file(s)")
 
     if ignore_multi_models and st and len(st) > 1:
         logger.writeln(f"{len(st)} models detected, but only the first one will be kept")

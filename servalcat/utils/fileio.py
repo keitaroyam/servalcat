@@ -393,14 +393,15 @@ def read_structure(xyz_in, assign_het_flags=True, merge_chain_parts=True, ignore
         st.setup_cell_images()
     else:
         raise RuntimeError("Unsupported file type: {}".format(spext[1]))
-    if st is not None:
-        if st.cell.is_crystal():
-            logger.writeln("    Unit cell: {:.4f} {:.4f} {:.4f} {:.3f} {:.3f} {:.3f}".format(*st.cell.parameters))
-            logger.writeln("  Space group: {}".format(st.spacegroup_hm))
-        if st.ncs:
-            n_given = sum(1 for x in st.ncs if x.given)
-            logger.writeln(" No. strict NCS: {} ({} already applied)".format(len(st.ncs), n_given))
-        logger.writeln("")
+    if st is None:
+        raise RuntimeError(f"No structure found in {xyz_in}")
+    if st.cell.is_crystal():
+        logger.writeln("    Unit cell: {:.4f} {:.4f} {:.4f} {:.3f} {:.3f} {:.3f}".format(*st.cell.parameters))
+        logger.writeln("  Space group: {}".format(st.spacegroup_hm))
+    if st.ncs:
+        n_given = sum(1 for x in st.ncs if x.given)
+        logger.writeln(" No. strict NCS: {} ({} already applied)".format(len(st.ncs), n_given))
+    logger.writeln("")
     if assign_het_flags:
         st.assign_het_flags()
     if merge_chain_parts:
@@ -549,6 +550,7 @@ def read_shelx_ins(ins_in=None, lines_in=None, ignore_q_peaks=True): # TODO supp
     sfacs = []
     latt, symms = 1, []
     fvar = []
+    part = 0
     prev_free_u_iso = -1
     info = dict(hklf=0)
     cif2cart = None
@@ -578,12 +580,15 @@ def read_shelx_ins(ins_in=None, lines_in=None, ignore_q_peaks=True): # TODO supp
             info["hklf"] = int(sp[1])
         elif ins == "FVAR":
             fvar.extend(map(float, sp[1:]))
+        elif ins == "PART":
+            part = int(sp[1]) if len(sp) > 1 else 0
         elif not re_kwd.search(ins):
             if not 4 < len(sp) < 13:
                 logger.writeln("cannot parse this line: {}".format(l))
                 continue
             site = gemmi.SmallStructure.Site()
             site.label = sp[0]
+            site.disorder_group = part
             try:
                 site.element = sfacs[int(sp[1])-1]
             except:
@@ -677,7 +682,7 @@ def read_shelx_hkl(cell, sg, hklf, file_in=None, lines_in=None):
     assert (file_in, lines_in).count(None) == 1
     hkls, vals, sigs = [], [], []
     if file_in:
-        with open(file_in) as f:
+        with gzip.open(file_in, "rt") if file_in.endswith(".gz") else open(file_in) as f:
             lines_in = f.readlines()
     for l in lines_in:
         if l.startswith(";"): continue
@@ -723,19 +728,14 @@ def read_shelx_hkl(cell, sg, hklf, file_in=None, lines_in=None):
     return mtz
 # read_shelx_hkl()
 
-def read_smcif_hkl(cif_in, cell_if_absent=None, sg_if_absent=None):
-    # Very crude support for smcif - just because I do not know other varieties.
-    # TODO other possible data types? (amplitudes?)
-    # TODO check _refln_observed_status?
-    logger.writeln("Reading hkl data from smcif: {}".format(cif_in))
-    b = gemmi.cif.read(cif_in).sole_block()
+def _cell_and_sg_from_smcif_block(b, cif_in, cell_if_absent=None, sg_if_absent=None):
     tab = b.find("_cell_", ["length_a", "length_b", "length_c",
                             "angle_alpha", "angle_beta", "angle_gamma"])
     if len(tab) > 1:
         raise RuntimeError(f"{cif_in}: multiple _cell")
     if len(tab) == 0:
         logger.writeln(" WARNING: no unit cell in this file")
-        cell = cell_if_absent
+        cell = cell_if_absent if (cell_if_absent is not None and cell_if_absent.is_crystal()) else None
     else:
         cell_par = []
         for i in range(6):
@@ -753,8 +753,25 @@ def read_smcif_hkl(cif_in, cell_if_absent=None, sg_if_absent=None):
             break
     else:
         sg = sg_if_absent
+    return cell, sg
+# _cell_and_sg_from_smcif_block()
 
-    if cell is None or sg is None:
+def read_smcif_hkl(cif_in, cell_if_absent=None, sg_if_absent=None, block=None):
+    # Very crude support for smcif - just because I do not know other varieties.
+    # TODO other possible data types? (amplitudes?)
+    # TODO check _refln_observed_status?
+    logger.writeln("Reading hkl data from smcif: {}".format(cif_in))
+    if block is None:
+        doc = gemmi.cif.read(cif_in)
+        for b in doc:
+            if b.find_loop("_refln_index_h") or b.find_loop("_diffrn_refln_index_h"):
+                block = b
+                break
+        else:
+            block = doc.sole_block()
+    b = block
+    cell, sg = _cell_and_sg_from_smcif_block(b, cif_in, cell_if_absent, sg_if_absent)
+    if cell is None or not cell.is_crystal() or sg is None:
         raise RuntimeError("Cell and/or symmetry operations not found in {}".format(cif_in))
 
     l = b.find_values("_refln_index_h").get_loop()
@@ -775,7 +792,13 @@ def read_smcif_hkl(cif_in, cell_if_absent=None, sg_if_absent=None):
         hkls.append(hkl)
         vals.append(gemmi.cif.as_number(l[i, i_int]))
         sigs.append(gemmi.cif.as_number(l[i, i_sig]))
-    
+
+    if not hkls:
+        mtz = gemmi.Mtz()
+        mtz.cell = cell
+        mtz.spacegroup = sg
+        return mtz
+
     ints = gemmi.Intensities()
     ints.set_data(cell, sg, numpy.asarray(hkls), numpy.asarray(vals), numpy.asarray(sigs))
     ints.merge_in_place(gemmi.DataType.Anomalous)
@@ -790,67 +813,160 @@ def read_smcif_hkl(cif_in, cell_if_absent=None, sg_if_absent=None):
 def read_smcif_shelx(cif_in):
     logger.writeln("Reading small molecule cif: {}".format(cif_in))
     b = gemmi.cif.read(cif_in).sole_block()
-    res_str = b.find_value("_shelx_res_file")
-    hkl_str = b.find_value("_shelx_hkl_file")
-    if not res_str: raise RuntimeError("_shelx_res_file not found in {}".format(cif_in))
-    if not hkl_str: raise RuntimeError("_shelx_hkl_file not found in {}".format(cif_in))
+    res_raw = b.find_value("_shelx_res_file")
+    hkl_raw = b.find_value("_shelx_hkl_file")
+    if not res_raw or gemmi.cif.is_null(res_raw): raise RuntimeError("_shelx_res_file not found in {}".format(cif_in))
+    if not hkl_raw or gemmi.cif.is_null(hkl_raw): raise RuntimeError("_shelx_hkl_file not found in {}".format(cif_in))
     
-    ss, info = read_shelx_ins(lines_in=res_str.splitlines())
-    mtz = read_shelx_hkl(ss.cell, ss.spacegroup, info.get("hklf"), lines_in=hkl_str.splitlines())
+    ss, info = read_shelx_ins(lines_in=gemmi.cif.as_string(res_raw).splitlines())
+    mtz = read_shelx_hkl(ss.cell, ss.spacegroup, info.get("hklf"), lines_in=gemmi.cif.as_string(hkl_raw).splitlines())
     return mtz, ss, info
 # read_smcif_shelx()
 
-def read_small_molecule_files(files):
-    st, mtz, hklf, wavelength = None, None, None, None
-    # first pass - find structure
-    for filename in files:
-        ext = splitext(filename)[1]
-        if ext in (".cif", ".res", ".ins", ".pdb", ".ent", ".mmcif"):
-            try:
-                st = read_structure(filename)
-            except:
-                continue
-            logger.writeln("Coordinates read from: {}".format(filename))
-            if ext in (".cif", ".res", ".ins"):
-                if ext == ".cif":
-                    b = gemmi.cif.read(filename).sole_block()
-                    res_str = b.find_value("_shelx_res_file")
-                else:
-                    with open(filename) as f:
-                        res_str = f.read()
-                if res_str:
+def _read_sm_model_meta(xyz_in):
+    hklf, wavelength = None, None
+    ext = splitext(xyz_in)[1].lower()
+    if ext in (".cif", ".mmcif", ".ent"):
+        try:
+            doc = gemmi.cif.read(xyz_in)
+        except ValueError:
+            doc = ()
+        for b in doc:
+            raw_res = b.find_value("_shelx_res_file")
+            res_str = gemmi.cif.as_string(raw_res) if (raw_res and not gemmi.cif.is_null(raw_res)) else ""
+            if res_str.strip():
+                try:
                     ss, info = read_shelx_ins(lines_in=res_str.splitlines())
                     hklf = info["hklf"]
                     if ss.wavelength > 0:
                         wavelength = ss.wavelength
+                except Exception as e:
+                    logger.writeln(f" WARNING: failed to parse _shelx_res_file in {xyz_in}: {e}")
+            w_col = b.find_values("_diffrn_radiation_wavelength")
+            if w_col and (w := gemmi.cif.as_number(w_col[0], 0)) > 0:
+                wavelength = w
+            if hklf is not None or wavelength is not None:
+                break
+    elif ext in (".res", ".ins"):
+        with gzip.open(xyz_in, "rt") if xyz_in.endswith(".gz") else open(xyz_in) as f:
+            res_str = f.read()
+        if res_str.strip():
+            ss, info = read_shelx_ins(lines_in=res_str.splitlines())
+            hklf = info["hklf"]
+            if ss.wavelength > 0:
+                wavelength = ss.wavelength
+    return hklf, wavelength
+# _read_sm_model_meta()
+
+def read_smhkl(hklin, cell_if_absent=None, sg_if_absent=None, hklf=None, wavelength_if_absent=None):
+    mtz = None
+    wavelength = None
+    ext = splitext(hklin)[1].lower()
+    try:
+        doc = gemmi.cif.read(hklin)
+    except ValueError as e: # not a cif file
+        if ext == ".hkl":
+            if cell_if_absent is None or not cell_if_absent.is_crystal() or sg_if_absent is None:
+                logger.writeln(f"ERROR: unit cell and space group are required to read SHELX HKL file: {hklin}")
+                return None
+            mtz = read_shelx_hkl(cell_if_absent, sg_if_absent, hklf, file_in=hklin)
+            if len(mtz.columns) > 0:
+                logger.writeln("reflection data read from: {}".format(hklin))
+            else:
+                mtz = None
+        else:
+            logger.writeln(f" {e}")
+    else:
+        for b in doc:
+            raw_hkl = b.find_value("_shelx_hkl_file")
+            hkl_str = gemmi.cif.as_string(raw_hkl) if (raw_hkl and not gemmi.cif.is_null(raw_hkl)) else ""
+            has_refln = bool(b.find_loop("_refln_index_h") or b.find_loop("_diffrn_refln_index_h"))
+            if not hkl_str.strip() and not has_refln:
+                continue
+            hklf_b = hklf
+            cell_fb, sg_fb = cell_if_absent, sg_if_absent
+            raw_res = b.find_value("_shelx_res_file")
+            res_str = gemmi.cif.as_string(raw_res) if (raw_res and not gemmi.cif.is_null(raw_res)) else ""
+            if res_str.strip():
+                try:
+                    ss, info = read_shelx_ins(lines_in=res_str.splitlines())
+                    hklf_b = info["hklf"]
+                    if ss.wavelength > 0:
+                        wavelength = ss.wavelength
+                    if ss.cell.is_crystal():
+                        cell_fb = ss.cell
+                    if ss.spacegroup is not None:
+                        sg_fb = ss.spacegroup
+                except Exception as e:
+                    logger.writeln(f" WARNING: failed to parse _shelx_res_file in {hklin}: {e}")
+            w_col = b.find_values("_diffrn_radiation_wavelength")
+            if w_col and (w := gemmi.cif.as_number(w_col[0], 0)) > 0:
+                wavelength = w
+            if hkl_str.strip():
+                cell_use, sg_use = _cell_and_sg_from_smcif_block(b, hklin, cell_fb, sg_fb)
+                if cell_use is None or not cell_use.is_crystal() or sg_use is None:
+                    raise RuntimeError("Cell and/or symmetry operations not found in {}".format(hklin))
+                mtz = read_shelx_hkl(cell_use, sg_use, hklf_b, lines_in=hkl_str.splitlines())
+                if len(mtz.columns) > 0:
+                    logger.writeln("reflection data read from: {}".format(hklin))
+                    break
+                mtz = None
+            if has_refln:
+                mtz = read_smcif_hkl(hklin, cell_fb, sg_fb, block=b)
+                if len(mtz.columns) > 0:
+                    break
+                mtz = None
+
+    if wavelength is None:
+        wavelength = wavelength_if_absent
+    if wavelength and mtz and len(mtz.datasets) > 1:
+        mtz.datasets[1].wavelength = wavelength
+    return mtz
+# read_smhkl()
+
+def read_small_molecule_files(files=None, hklin=None, xyzin=None):
+    if hklin is not None:
+        assert files is None
+        st, hklf, wavelength = None, None, None
+        if type(xyzin) is gemmi.Structure:
+            st = xyzin
+        elif xyzin is not None:
+            st = read_structure(xyzin)
+            logger.writeln("Coordinates read from: {}".format(xyzin))
+            hklf, wavelength = _read_sm_model_meta(xyzin)
+        mtz = read_smhkl(hklin,
+                         cell_if_absent=st.cell if st is not None else None,
+                         sg_if_absent=st.find_spacegroup() if st is not None else None,
+                         hklf=hklf,
+                         wavelength_if_absent=wavelength)
+        return st, mtz
+
+    st, st_file, mtz, hklf, wavelength = None, None, None, None, None
+    # first pass - find structure
+    for filename in files:
+        ext = splitext(filename)[1].lower()
+        if ext in (".cif", ".res", ".ins", ".pdb", ".ent", ".mmcif"):
+            try:
+                st = read_structure(filename)
+            except Exception:
+                continue
+            st_file = filename
+            logger.writeln("Coordinates read from: {}".format(filename))
+            hklf, wavelength = _read_sm_model_meta(filename)
     if st is None:
         logger.writeln("ERROR: coordinates not found.")
         return None, None
-    
-    # second pass - find hkl
-    for filename in files:
-        ext = splitext(filename)[1]
-        try:
-            b = gemmi.cif.read(filename).sole_block()
-            hkl_str = b.find_value("_shelx_hkl_file")
-            if hkl_str:
-                mtz = read_shelx_hkl(st.cell, st.find_spacegroup(), hklf, lines_in=hkl_str.splitlines())
-                logger.writeln("reflection data read from: {}".format(filename))
-            elif b.find_loop("_refln_index_h") or b.find_loop("_diffrn_refln_index_h"):
-                mtz = read_smcif_hkl(filename, st.cell, st.find_spacegroup())
-            if tmp := b.find_value("_diffrn_radiation_wavelength"): # XXX could be multiple
-                if (tmp2 := gemmi.cif.as_number(tmp, 0)) > 0:
-                    wavelength = tmp2
-        except ValueError as e: # not a cif file
-            if ext == ".hkl":
-                mtz = read_shelx_hkl(st.cell, st.find_spacegroup(), hklf, file_in=filename)
-                logger.writeln("reflection data read from: {}".format(filename))
-            else:
-                logger.writeln(f" {e}")                
 
-    if wavelength and mtz and len(mtz.datasets) > 1:
-        mtz.datasets[1].wavelength = wavelength
+    # second pass - find hkl (prefer files other than the coordinate file when multiple files are given)
+    hkl_candidates = [f for f in files if f != st_file]
+    if st_file is not None:
+        hkl_candidates.append(st_file)
+    for filename in hkl_candidates:
+        mtz = read_smhkl(filename, st.cell, st.find_spacegroup(), hklf, wavelength)
+        if mtz is not None:
+            break
     return st, mtz
+# read_small_molecule_files()
 
 def read_sequence_file(f):
     # TODO needs improvement
