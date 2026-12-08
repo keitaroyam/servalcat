@@ -1832,13 +1832,15 @@ def process_input(hklin, labin, n_bins_ml, free, xyzin=None, d_max=None, d_min=N
     if col_types[labin[0]] not in labs_and_types:
         raise RuntimeError("MTZ column {} is neither amplitude nor intensity".format(labin[0]))
     if col_types[labin[0]] == "J": # may be unmerged data
+        hkl_arr = mtz.make_miller_array()
+        sel_non0 = ~numpy.all(hkl_arr == 0, axis=1)
         if (d_min, d_max).count(None) != 2:
             d_array = mtz.make_d_array()
-            sel = ((0 if d_min is None else d_min) < d_array) & (d_array < (numpy.inf if d_max is None else d_max))
+            sel = sel_non0 & ((0 if d_min is None else d_min) < d_array) & (d_array < (numpy.inf if d_max is None else d_max))
         else:
-            sel = ...
+            sel = sel_non0
         ints = gemmi.Intensities()
-        ints.set_data(mtz.cell, sg_use, mtz.make_miller_array()[sel],
+        ints.set_data(mtz.cell, sg_use, hkl_arr[sel],
                       mtz.array[sel,mtz.column_labels().index(labin[0])],
                       mtz.array[sel,mtz.column_labels().index(labin[1])])
         dtype = ints.prepare_for_merging(gemmi.DataType.Mean) # do we want Anomalous?
@@ -1887,6 +1889,10 @@ def process_input(hklin, labin, n_bins_ml, free, xyzin=None, d_max=None, d_min=N
 
     hkldata.switch_to_asu()
     hkldata.remove_systematic_absences()
+    sel_000 = (hkldata.df.H == 0) & (hkldata.df.K == 0) & (hkldata.df.L == 0)
+    if sel_000.any():
+        logger.writeln("Removing (0,0,0) reflection")
+        hkldata.df = hkldata.df[~sel_000]
     #hkldata.df = hkldata.df.astype({name: 'float64' for name in ["I","SIGI","FP","SIGFP"] if name in hkldata.df})
     d_min_max_data = hkldata.d_min_max(newlabels)
     if d_min is None and hkldata.d_min_max()[0] != d_min_max_data[0]:

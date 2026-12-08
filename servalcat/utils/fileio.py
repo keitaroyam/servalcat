@@ -770,6 +770,8 @@ def read_smcif_hkl(cif_in, cell_if_absent=None, sg_if_absent=None):
     hkls, vals, sigs = [], [], []
     for i in range(l.length()):
         hkl = [gemmi.cif.as_int(l[i, j]) for j in i_hkl]
+        if hkl == [0, 0, 0]:
+            continue
         hkls.append(hkl)
         vals.append(gemmi.cif.as_number(l[i, i_int]))
         sigs.append(gemmi.cif.as_number(l[i, i_sig]))
