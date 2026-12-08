@@ -478,18 +478,27 @@ struct RefineParams {
         atoms[i]->pos.at(j) = x[k++];
 
     // ADP
-    for (int i :  param_to_atom(Type::B))
+    for (int i : param_to_atom(Type::B))
       if (aniso) {
-        // TODO eig to set minimum
-        gemmi::SMat33<double> m = {x[k], x[k+1], x[k+2], x[k+3], x[k+4], x[k+5]};
+        const gemmi::SMat33<double> m = {x[k], x[k+1], x[k+2], x[k+3], x[k+4], x[k+5]};
         double eig[3] = {};
         const gemmi::Mat33 V = gemmi::eigen_decomposition(m, eig);
-        for (int j = 0; j < 3; ++j)
-          eig[j] = std::max(eig[j], min_b);
-        const gemmi::SMat33<double> m2 = {eig[0], eig[1], eig[2], 0, 0, 0};
-        atoms[i]->aniso = m2.transformed_by<float>(V).scaled<float>(1. / gemmi::u_to_b());
+        if (eig[0] < min_b || eig[1] < min_b || eig[2] < min_b) {
+          for (int j = 0; j < 3; ++j)
+            eig[j] = std::max(eig[j], min_b);
+          const gemmi::SMat33<double> m2 = {eig[0], eig[1], eig[2], 0, 0, 0};
+          atoms[i]->aniso = m2.transformed_by<float>(V).scaled<float>(1. / gemmi::u_to_b());
+        } else {
+          const double inv_ub = 1. / gemmi::u_to_b();
+          atoms[i]->aniso = {static_cast<float>(m.u11 * inv_ub),
+                             static_cast<float>(m.u22 * inv_ub),
+                             static_cast<float>(m.u33 * inv_ub),
+                             static_cast<float>(m.u12 * inv_ub),
+                             static_cast<float>(m.u13 * inv_ub),
+                             static_cast<float>(m.u23 * inv_ub)};
+        }
         atoms[i]->b_iso = atoms[i]->aniso.trace() / 3. * gemmi::u_to_b();
-        k+= 6;
+        k += 6;
       } else
         atoms[i]->b_iso = std::max(x[k++], min_b);
 

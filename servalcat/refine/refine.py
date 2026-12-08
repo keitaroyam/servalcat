@@ -157,6 +157,7 @@ class RefineConfig:
         metadata={"help": ""}
     )
     fisher: FisherMode = FisherMode.nondiag
+    min_b: float = 0.05
     write_trajectory: bool = False
     exte_files: List[str] = field(default_factory=list)
 
@@ -980,7 +981,7 @@ class Refine:
         self.ns = gemmi.NeighborSearch(self.st, 4.).populate()
 
     def set_x(self, x):
-        self.params.set_x(x, min_b=0.5)
+        self.params.set_x(x, min_b=self.cfg.min_b)
         max_occ = {}
         if self.params.is_refined(Type.Q) and self.geom.specs:
             max_occ = {atom: 1./(len(images)+1) for atom, images, _, _ in self.geom.specs}
@@ -1211,7 +1212,7 @@ class Refine:
                 prev_cc_stats["cc_prev_dxyz"] = None
         min_b_stats = {}
         if len(dx2[sel_b]) > 0:
-            def _count_min_b(b_new_vec, min_b=0.5):
+            def _count_min_b(b_new_vec, min_b=self.cfg.min_b):
                 if self.params.aniso:
                     b6 = b_new_vec.reshape(-1, 6)
                     m = numpy.empty((len(b6), 3, 3), dtype=numpy.float64)
@@ -1311,7 +1312,7 @@ class Refine:
                                       }
         if self.ll is not None:
             self.ll.update_fc()
-            self.ll.overall_scale()
+            self.ll.overall_scale(min_b=self.cfg.min_b)
             self.ll.update_ml_params()
             self.ll.prepare_target()
             llstats = self.ll.calc_stats(bin_stats=True)
@@ -1359,7 +1360,7 @@ class Refine:
             if self.ll is not None:
                 if i == ncycles - 1: # last cycle
                     self.params.ensure_occ_constraints()
-                self.ll.overall_scale()
+                self.ll.overall_scale(min_b=self.cfg.min_b)
                 f0 = self.ll.calc_target()
                 self.ll.update_ml_params()
                 self.ll.prepare_target()

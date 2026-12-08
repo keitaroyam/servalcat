@@ -110,10 +110,12 @@ class LL_SPA:
             logger.writeln("Adjusting overall B to avoid too small value")
             b += min_b - tmp
         logger.writeln("Applying overall B to model: {:.2f}".format(b))
-        utils.model.shift_b(self.st[0], b)
-        # adjust Fc
-        k_iso = self.hkldata.debye_waller_factors(b_iso=b)
-        self.hkldata.df["FC"] *= k_iso
+        clamped = utils.model.shift_b(self.st[0], b, min_b=min_b)
+        if clamped:
+            self.update_fc()
+        else:
+            k_iso = self.hkldata.debye_waller_factors(b_iso=b)
+            self.hkldata.df["FC"] *= k_iso
         # adjust Fo
         self.hkldata.df[self.lab_obs] /= k
     # overall_scale()

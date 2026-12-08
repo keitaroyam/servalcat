@@ -138,7 +138,7 @@ class LL_Xtal:
         self.scaling.scale(b_min=min_b - min_b_model)
         self.b_aniso = self.scaling.b_aniso
         logger.writeln(" Applying overall B to model: {:.2f}".format(self.scaling.b_iso))
-        utils.model.shift_b(self.st[0], self.scaling.b_iso)
+        clamped = utils.model.shift_b(self.st[0], self.scaling.b_iso, min_b=min_b)
         k_iso = self.hkldata.debye_waller_factors(b_iso=self.scaling.b_iso)
         self.hkldata.df["k_aniso"] = self.hkldata.debye_waller_factors(b_cart=self.b_aniso)
         if self.use_solvent:
@@ -162,10 +162,22 @@ class LL_Xtal:
             if not self.is_int and "S0" in self.hkldata.binned_df["ml"]:
                 self.hkldata.binned_df["ml"]["S0"] /= self.scaling.k_overall**2
 
-        if self.twin_data:
+        if clamped:
+            extra_end = len(self.fc_labs)
+            if self.twin_data:
+                if self.twin_data.f_calc.shape[1] > 1:
+                    k_iso_tw = self.twin_data.debye_waller_factors(b_iso=self.scaling.b_iso)[:, None]
+                    self.twin_data.f_calc[:, 1:extra_end] *= k_iso_tw
+            else:
+                for lab in self.fc_labs[1:extra_end]:
+                    self.hkldata.df[lab] *= k_iso
+            self.update_fc()
+        elif self.twin_data:
             self.twin_data.f_calc[:] *= self.twin_data.debye_waller_factors(b_iso=self.scaling.b_iso)[:,None]
         else:
             for lab in self.fc_labs: self.hkldata.df[lab] *= k_iso
+            if "FC''" in self.hkldata.df:
+                self.hkldata.df["FC''"] *= k_iso
             self.hkldata.df["FC"] = self.hkldata.df[self.fc_labs].sum(axis=1)
 
         if self.is_int:
@@ -184,11 +196,20 @@ class LL_Xtal:
     # _overall_scale()
     
     def overall_scale(self, min_b=0.1):
-        b_resid = sigmaa.subtract_common_aniso_from_model(self.st)
+        b_resid = sigmaa.subtract_common_aniso_from_model(self.st, min_b=min_b)
         if any(b_resid.elements_pdb()):
             if self.scaling.b_aniso is not None:
                 self.scaling.b_aniso += gemmi.SMat33d(*b_resid.elements_pdb())
-            self.update_fc()
+            if not self.twin_data and all(cra.atom.aniso.nonzero() for m in self.st for cra in m.all()):
+                k_resid_inv = self.hkldata.debye_waller_factors(
+                    b_cart=gemmi.SMat33d(*(-x for x in b_resid.elements_pdb()))
+                )
+                self.hkldata.df[self.fc_labs[0]] *= k_resid_inv
+                if "FC''" in self.hkldata.df:
+                    self.hkldata.df["FC''"] *= k_resid_inv
+                self.hkldata.df["FC"] = self.hkldata.df[self.fc_labs].sum(axis=1)
+            else:
+                self.update_fc()
         self._overall_scale(min_b)
         #for i_bin, idxes in self.hkldata.binned("stat"):
         #    obs = self.hkldata.df["FP"].to_numpy()[idxes]
