@@ -301,6 +301,9 @@ class LL_Xtal:
                 eps_arr = self.hkldata.df.epsilon.to_numpy()[idxes]
                 g, d2 = integr.ll_int_der12_fc(io_arr, sigio_arr, kani_arr, S, fc_abs_arr,
                                                c_arr, eps_arr)
+                sig_iso = sigio_arr / numpy.maximum(kani_arr**2, 1e-30)
+                m_c2 = fc_abs_arr**2 / numpy.maximum(fc_abs_arr**2 + eps_arr * S + sig_iso, 1e-30)
+                d2 = numpy.where(c_arr == 2, d2 * (1.0 + m_c2), d2)
                 g *= Ds[:,0]
                 dll_dab[idxes] = g * expip
                 d2ll_dab2[idxes] = d2 * Ds[:,0]**2
@@ -334,7 +337,7 @@ class LL_Xtal:
                             m = numpy.tanh(X)
                             g = (Fc_abs - m * Fo) / Sigma * Ds[:,0]
                             dll_dab[cidxes] = g * expip
-                            d2ll_dab2[cidxes] = (1. / Sigma - (Fo / Sigma)**2 * (1. - m**2)) * Ds[:,0]**2
+                            d2ll_dab2[cidxes] = (1. / Sigma - (Fo / Sigma)**2 * (1. - m**2)) * (1. + m**2) * Ds[:,0]**2
             dll_dab *= self.hkldata.debye_waller_factors(b_iso=-blur)
 
         if self.mott_bethe:
