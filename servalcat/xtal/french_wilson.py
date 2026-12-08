@@ -102,9 +102,24 @@ def optimize_Sigma(hkldata, B, max_cycle=10, gtol=1e-4, ftol=1e-7):
         #logger.writeln("Bin {}".format(i_bin))
         zeros_bin = numpy.zeros(len(idxes))
         S0 = hkldata.binned_df["ml"].loc[i_bin, "S0"]
-        sig_bin = sigIo[idxes] / (epsilon[idxes] * numpy.maximum(k_ani[idxes]**2, 1e-30))
+        k_ani2_bin = numpy.maximum(k_ani[idxes]**2, 1e-30)
+        sig_bin = sigIo[idxes] / (epsilon[idxes] * k_ani2_bin)
         sig_pos = sig_bin[numpy.isfinite(sig_bin) & (sig_bin > 0)]
         S_min = 1e-6 * float(numpy.median(sig_pos)) if sig_pos.size > 0 else float(numpy.finfo(float).tiny)
+        valid_sig3 = (
+            numpy.isfinite(Io[idxes]) & numpy.isfinite(sigIo[idxes]) &
+            (sigIo[idxes] > 0) & (llweight[idxes] > 0) & numpy.isfinite(k_ani2_bin)
+        )
+        if numpy.any(valid_sig3):
+            w_b = llweight[idxes][valid_sig3] * (k_ani2_bin[valid_sig3] ** 2)
+            w_b_sum = float(numpy.sum(w_b))
+            if w_b_sum > 0.0:
+                i_sig3 = numpy.maximum(0.0, Io[idxes][valid_sig3] - 3.0 * sigIo[idxes][valid_sig3]) / (
+                    epsilon[idxes][valid_sig3] * k_ani2_bin[valid_sig3]
+                )
+                S_min = max(S_min, 0.25 * float(numpy.sum(w_b * i_sig3) / w_b_sum))
+        if S0 < S_min:
+            S0 = S_min
         for j in range(max_cycle):
             #print(f"{i_bin=} {j=} {S0=}")
             compute_bin_ll = lambda x: numpy.nansum(integr.ll_int(Io[idxes], sigIo[idxes], k_ani[idxes],
@@ -208,13 +223,28 @@ def determine_Sigma_and_aniso(hkldata, xtol=1e-4, ftol_rel=1e-7):
     bin_ids = [b for b, _ in bins]
     idx_list = [idxes for _, idxes in bins]
 
-    u = numpy.log(hkldata.binned_df["ml"].loc[bin_ids, "S0"].to_numpy(dtype=float))
-    u_min = numpy.empty(n_bins)
-    for m, idxes in enumerate(idx_list):
-        sb = sigIo[idxes] / eps[idxes]
-        sb_pos = sb[numpy.isfinite(sb) & (sb > 0)]
-        S_floor = 1e-6 * float(numpy.median(sb_pos)) if sb_pos.size > 0 else float(numpy.finfo(float).tiny)
-        u_min[m] = numpy.log(max(S_floor, float(numpy.finfo(float).tiny)))
+    def calc_u_min(k_ani_cur):
+        k_ani2_all = numpy.maximum(k_ani_cur**2, 1e-30)
+        out = numpy.empty(n_bins)
+        for m, idxes in enumerate(idx_list):
+            k2_b = k_ani2_all[idxes]
+            sb = sigIo[idxes] / (eps[idxes] * k2_b)
+            sb_pos = sb[numpy.isfinite(sb) & (sb > 0)]
+            S_floor = 1e-6 * float(numpy.median(sb_pos)) if sb_pos.size > 0 else float(numpy.finfo(float).tiny)
+            valid_s3 = (
+                numpy.isfinite(Io[idxes]) & numpy.isfinite(sigIo[idxes]) &
+                (sigIo[idxes] > 0) & (llw[idxes] > 0) & numpy.isfinite(k2_b)
+            )
+            if numpy.any(valid_s3):
+                w_b = llw[idxes][valid_s3] * (k2_b[valid_s3] ** 2)
+                w_b_sum = float(numpy.sum(w_b))
+                if w_b_sum > 0.0:
+                    i_sig3 = numpy.maximum(0.0, Io[idxes][valid_s3] - 3.0 * sigIo[idxes][valid_s3]) / (
+                        eps[idxes][valid_s3] * k2_b[valid_s3]
+                    )
+                    S_floor = max(S_floor, 0.25 * float(numpy.sum(w_b * i_sig3) / w_b_sum))
+            out[m] = numpy.log(max(S_floor, float(numpy.finfo(float).tiny)))
+        return out
 
     def eval_f_and_kani(x_vec, u_vec):
         b6 = numpy.dot(x_vec, adpdirs)
@@ -226,6 +256,9 @@ def determine_Sigma_and_aniso(hkldata, xtol=1e-4, ftol_rel=1e-7):
         return f_val, k_ani_v
 
     x = numpy.zeros(n_adp, dtype=float)
+    u = numpy.log(hkldata.binned_df["ml"].loc[bin_ids, "S0"].to_numpy(dtype=float))
+    u_min = calc_u_min(numpy.ones(len(Io)))
+    u = numpy.maximum(u, u_min)
     f0, k_ani = eval_f_and_kani(x, u)
 
     for icyc in range(50):
@@ -301,11 +334,20 @@ def determine_Sigma_and_aniso(hkldata, xtol=1e-4, ftol_rel=1e-7):
         for ls in range(8):
             alpha = 0.5 ** ls
             x_try = x + alpha * dx
+            if ssqmat.shape[1] > 0:
+                max_exp = float(numpy.max(numpy.abs(numpy.dot(numpy.dot(x_try, adpdirs), ssqmat))))
+                if max_exp > 25.0:
+                    x_try = x_try * (25.0 / max_exp)
             u_try = numpy.maximum(u_min, u + alpha * du)
             f_try, k_try = eval_f_and_kani(x_try, u_try)
             if f_try <= f0:
+                step_x = x_try - x
+                u_min = calc_u_min(k_try)
+                u_clamped = numpy.maximum(u_min, u_try)
+                if numpy.any(u_clamped != u_try):
+                    u_try = u_clamped
+                    f_try, k_try = eval_f_and_kani(x_try, u_try)
                 x, u, f1, k_ani = x_try, u_try, f_try, k_try
-                step_x = alpha * dx
                 accepted = True
                 break
 
