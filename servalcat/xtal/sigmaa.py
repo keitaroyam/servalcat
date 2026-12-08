@@ -643,7 +643,15 @@ class LsqScale:
 
         t0 = time.time()
         if 1:
-            x = numpy.array(x0)
+            def _clamp_aniso_x(x_vec):
+                if nadp > 0 and self.s2mat.shape[1] > 0:
+                    b_ani = numpy.dot(x_vec[2:nadp+2], self.adpdirs)
+                    max_exp = float(numpy.max(numpy.abs(numpy.dot(b_ani, self.s2mat))))
+                    if max_exp > 25.0:
+                        x_vec[2:nadp+2] *= 25.0 / max_exp
+
+            x = numpy.array(x0, dtype=float)
+            _clamp_aniso_x(x)
             n_outer = (6 if self.func_type == "log_cosh" else 4) if self.use_unbiased_int else (3 if self.func_type == "log_cosh" else 1)
             n_inner = 25 if self.use_unbiased_int else 40
             for outer in range(n_outer):
@@ -661,6 +669,7 @@ class LsqScale:
                         if self.k_trans(x[0]) <= 0: x[0] = max(x_ini[0] * 0.5, 1e-8)
                         if x[1] < self.b_min:
                             x[1] = self.b_min
+                        _clamp_aniso_x(x)
                         if use_sol:
                             if x[-1] < self.B_sol_lim[0]: x[-1] = self.B_sol_lim[0]
                             elif x[-1] > self.B_sol_lim[1]: x[-1] = self.B_sol_lim[1]
@@ -1516,18 +1525,29 @@ def refine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
             b_aniso = gemmi.SMat33d(*numpy.dot(res.x, adpdirs))
             f1 = res.fun
         else:
+            S2mat_all = hkldata.ssq_mat()
             B_converged = False
             for j in range(10):
                 x = numpy.dot(SMattolist(b_aniso), numpy.linalg.pinv(adpdirs))
+                if S2mat_all.shape[1] > 0:
+                    max_exp0 = float(numpy.max(numpy.abs(numpy.dot(numpy.dot(x, adpdirs), S2mat_all))))
+                    if max_exp0 > 25.0:
+                        x = x * (25.0 / max_exp0)
+                        b_aniso = gemmi.SMat33d(*numpy.dot(x, adpdirs))
                 f0 = target_ani(x)
                 shift = shift_ani(x)
                 for i in range(3):
                     ss = shift / 2**i
-                    f1 = target_ani(x + ss)
+                    x_try = x + ss
+                    if S2mat_all.shape[1] > 0:
+                        max_exp = float(numpy.max(numpy.abs(numpy.dot(numpy.dot(x_try, adpdirs), S2mat_all))))
+                        if max_exp > 25.0:
+                            x_try = x_try * (25.0 / max_exp)
+                    f1 = target_ani(x_try)
                     #logger.writeln("{:2d} f0 = {:.3e} shift = {} df = {:.3e}".format(j, f0, ss, f1 - f0))
                     if f1 < f0:
-                        b_aniso = gemmi.SMat33d(*numpy.dot(x+ss, adpdirs))
-                        if numpy.max(numpy.abs(ss)) < 1e-4: B_converged = True
+                        b_aniso = gemmi.SMat33d(*numpy.dot(x_try, adpdirs))
+                        if numpy.max(numpy.abs(x_try - x)) < 1e-4: B_converged = True
                         break
                 else:
                     B_converged = True
