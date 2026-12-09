@@ -1374,17 +1374,20 @@ void add_refine(nb::module_& m) {
     for (int i = 0; i < n_par; ++i) smoothed[i].resize(n);
     for (int i = 0; i < n; ++i) {
       const double s_i = s_(0) + s_step * (i + 0.5);
+      double dx0 = sq(s_i - bin_cen_(0)) / krn2;
+      for (size_t j = 1; j < n_bin; ++j)
+        dx0 = std::min(dx0, sq(s_i - bin_cen_(j)) / krn2);
       double an = 0.;
-      for (int j = 0; j < n_bin; ++j) {
-        double dx = sq(s_i - bin_cen_(j)) / krn2;
-        if (dx > 30) continue; // skip small contribution
-        double expdx = std::exp(-dx);
+      for (size_t j = 0; j < n_bin; ++j) {
+        const double dx = sq(s_i - bin_cen_(j)) / krn2 - dx0;
+        if (dx > 60) continue; // skip small contribution
+        const double expdx = std::exp(-dx);
         an += expdx;
-        for (int k = 0; k < n_par; ++k)
+        for (size_t k = 0; k < n_par; ++k)
           smoothed[k][i] += expdx * bin_val_(j, k);
       }
-      for (int k = 0; k < n_par; ++k)
-        smoothed[k][i] /= an; // FIXME an may be zero
+      for (size_t k = 0; k < n_par; ++k)
+        smoothed[k][i] /= an;
     }
 
     // apply to array with the nearest neighbour
