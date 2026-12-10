@@ -286,16 +286,12 @@ def main(args):
 
     obs_lab = "I" if is_int else "FP"
     reso = float(hkldata.d_min_max(labs=[obs_lab])[0])
-    if args.target_bond_rmsz_range is None:
-        bond_rmsz_range = default_target_bond_rmsz_range(reso)
-        if not args.no_weight_adjust and not args.unrestrained:
-            logger.writeln(
-                "Target bond rmsZ range for d_min= {:.2f} A: [{:.2f}, {:.2f}]".format(
-                    reso, bond_rmsz_range[0], bond_rmsz_range[1]
-                )
-            )
-    else:
+    if args.target_bond_rmsz_range is not None:
         bond_rmsz_range = list(args.target_bond_rmsz_range)
+    elif args.no_weight_adjust or args.unrestrained:
+        bond_rmsz_range = default_target_bond_rmsz_range(reso)
+    else:
+        bond_rmsz_range = None
 
     # auto weight
     if args.weight is None:
@@ -355,6 +351,33 @@ def main(args):
                  twin=args.twin, twin_mlalpha=args.twin_mlalpha,
                  addends=addends, addends2=addends2, is_int=is_int,
                  robust_func=robust_func, fisher=refine_cfg.fisher)
+    if bond_rmsz_range is None:
+        def bond_rmsz_range():
+            b_tot = gemmi.SMat33d(*ll.b_aniso.elements_pdb())
+            aniso_rem = [cra.atom.aniso.added_kI(-cra.atom.aniso.trace() / 3).elements_pdb()
+                         for m in st for cra in m.all() if cra.atom.aniso.nonzero()]
+            if aniso_rem:
+                adpdirs = utils.model.adp_constraints(st.find_spacegroup().operations(), st.cell, tr0=True)
+                if adpdirs.size > 0:
+                    med_b = numpy.median(numpy.array(aniso_rem), axis=0) * utils.model.u_to_b
+                    b_tot += gemmi.SMat33d(*adpdirs.dot(med_b).dot(adpdirs))
+            _, d_eff = utils.hkl.estimate_sigfree_effective_obs(
+                hkldata, obs_col="I" if "I" in hkldata.df else "FP", b_aniso=b_tot
+            )
+            rng = default_target_bond_rmsz_range(d_eff)
+            if d_eff > reso + 0.05:
+                logger.writeln(
+                    "Target bond rmsZ range for d_min= {:.2f} A (effective {:.2f} A): [{:.2f}, {:.2f}]".format(
+                        reso, d_eff, rng[0], rng[1]
+                    )
+                )
+            else:
+                logger.writeln(
+                    "Target bond rmsZ range for d_min= {:.2f} A: [{:.2f}, {:.2f}]".format(
+                        reso, rng[0], rng[1]
+                    )
+                )
+            return rng
     refiner = Refine(st, geom, refine_cfg, refine_params, ll=ll,
                      unrestrained=args.unrestrained)
 

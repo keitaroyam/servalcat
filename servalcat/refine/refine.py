@@ -1313,6 +1313,8 @@ class Refine:
         if self.ll is not None:
             self.ll.update_fc()
             self.ll.overall_scale(min_b=self.cfg.min_b)
+            if callable(weight_adjust_bond_rmsz_range):
+                weight_adjust_bond_rmsz_range = weight_adjust_bond_rmsz_range()
             self.ll.update_ml_params()
             self.ll.prepare_target()
             llstats = self.ll.calc_stats(bin_stats=True)
@@ -1322,6 +1324,8 @@ class Refine:
             if "twin_alpha" in llstats:
                 stats[-1]["twin_alpha"] = llstats["twin_alpha"]
             show_binstats(llstats["bin_stats"], 0)
+        elif callable(weight_adjust_bond_rmsz_range):
+            weight_adjust_bond_rmsz_range = weight_adjust_bond_rmsz_range()
         if self.params.is_refined(Type.B):
             utils.model.adp_analysis(self.st)
         if stats_json_out:

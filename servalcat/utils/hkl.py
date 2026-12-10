@@ -208,6 +208,76 @@ def calc_lowtail_vnoise(Io_b, mu_b, c_b):
     return float(v_noise)
 # calc_lowtail_vnoise()
 
+def estimate_sigfree_effective_obs(hkldata, obs_col="I", b_aniso=None):
+    """
+    Estimate effective informative observation count n_eff and volume-equivalent
+    effective resolution d_eff without relying on sigma(I) / sigma(F), using
+    anisotropic falloff b_aniso (e.g. from Cycle-0 LsqScale) in a single pass.
+    """
+    assert obs_col in ("I", "FP")
+    df = hkldata.df
+    obs_arr = df[obs_col].to_numpy(dtype=float)
+    valid = numpy.isfinite(obs_arr)
+    n_obs = int(numpy.sum(valid))
+    n_all = max(1, len(df))
+    d_nom = float(hkldata.d_min_max(labs=[obs_col])[0])
+    if n_obs < 20:
+        d_eff = max(d_nom, d_nom * ((max(n_obs, 1) / float(n_all)) ** (-1.0 / 3.0)))
+        return float(n_obs), float(d_eff)
+
+    eps = df.epsilon.to_numpy(dtype=float)
+    c = df.centric.to_numpy(dtype=float) + 1.0
+    s2 = 1.0 / (hkldata.d_spacings().to_numpy(dtype=float) ** 2)
+    n_sh = int(numpy.clip(n_obs // 150, 5, 25))
+    edges = numpy.linspace(numpy.min(s2[valid]), numpy.max(s2[valid]) + 1e-12, n_sh + 1)
+    sh_idx = numpy.clip(numpy.searchsorted(edges, s2, side="right") - 1, 0, n_sh - 1)
+
+    if obs_col != "I":
+        w_info = numpy.zeros(len(df), dtype=float)
+        for b in range(n_sh):
+            m = valid & (sh_idx == b) & (eps > 0)
+            if numpy.sum(m) < 5:
+                w_info[m] = 1.0
+                continue
+            fn = obs_arr[m] / numpy.sqrt(eps[m])
+            mean_f = float(numpy.mean(fn))
+            if mean_f <= 0.0:
+                continue
+            rel_var = float(numpy.var(fn)) / (mean_f ** 2)
+            fcen = float(numpy.mean(c[m] == 2.0))
+            wilson_rv = (1.0 - fcen) * (4.0 / numpy.pi - 1.0) + fcen * (numpy.pi / 2.0 - 1.0)
+            w_info[m] = float(numpy.clip(rel_var / max(wilson_rv * 0.85, 1e-6), 0.0, 1.0))
+        n_eff = float(numpy.sum(w_info))
+        d_eff = max(d_nom, d_nom * ((max(n_eff, 1.0) / float(n_all)) ** (-1.0 / 3.0)))
+        return n_eff, float(d_eff)
+
+    if b_aniso is not None:
+        k_ani2 = numpy.asarray(hkldata.debye_waller_factors(b_cart=b_aniso), dtype=float) ** 2
+    elif "k_aniso" in df:
+        k_ani2 = df["k_aniso"].to_numpy(dtype=float) ** 2
+    else:
+        k_ani2 = numpy.ones(len(df), dtype=float)
+
+    w_info = numpy.zeros(len(df), dtype=float)
+    for b in range(n_sh):
+        m = valid & (sh_idx == b) & (eps > 0)
+        if not numpy.any(m):
+            continue
+        a = eps[m] * k_ani2[m]
+        den = float(numpy.sum(a * a))
+        Sigma_b = max(0.0, float(numpy.sum(a * obs_arr[m])) / den) if den > 1e-30 else 0.0
+        if Sigma_b <= 0.0:
+            continue
+        mu_m = a * Sigma_b
+        vn = calc_lowtail_vnoise(obs_arr[m], mu_m, c[m])
+        vs = c[m] * (mu_m ** 2)
+        w_info[m] = vs / numpy.maximum(vs + vn, 1e-30)
+
+    n_eff = float(numpy.sum(w_info))
+    d_eff = max(d_nom, d_nom * ((max(n_eff, 1.0) / float(n_all)) ** (-1.0 / 3.0)))
+    return n_eff, float(d_eff)
+# estimate_sigfree_effective_obs()
+
 def decide_ml_binning(hkldata, data_label, free_label, free, use, n_per_bin, max_bins):
     assert use in ("all", "work", "test")
     if n_per_bin is None:
