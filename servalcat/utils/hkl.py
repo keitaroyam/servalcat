@@ -187,6 +187,27 @@ def mtz_selected(mtz, columns):
     return mtz2
 # mtz_selected()
 
+def calc_lowtail_vnoise(Io_b, mu_b, c_b):
+    """
+    sigma(I)-free experimental intensity error variance estimate from the lower tail (q50 - q15.87) of Io_b.
+    Immune to bright upper-tail structural spikes (superstructures, fiber/sheet reflections, heavy atoms).
+    """
+    if len(Io_b) < 6:
+        return 0.0
+    # 15.8655% = Phi(-1) (-1 sigma of N(0,1), so q50 - q16 = sigma_meas for Gaussian noise);
+    # noiseless Wilson q50 - q16 is ln(2*Phi(1))*mu = 0.5204*mu (acentric) and 0.4149*mu (centric)
+    q16, q50 = numpy.percentile(Io_b, [15.8655, 50.0])
+    obs_low_spread = max(0.0, float(q50 - q16))
+    med_mu = float(numpy.median(mu_b))
+    fcen = float(numpy.mean(c_b == 2.0))
+    wilson_fac = (1.0 - fcen) * 0.5204 + fcen * 0.4149
+    sig_low_spread = wilson_fac * med_mu
+    v_noise = max(0.0, obs_low_spread ** 2 - sig_low_spread ** 2)
+    if q50 < 0.0:
+        v_noise += float(q50 ** 2)
+    return float(v_noise)
+# calc_lowtail_vnoise()
+
 def decide_ml_binning(hkldata, data_label, free_label, free, use, n_per_bin, max_bins):
     assert use in ("all", "work", "test")
     if n_per_bin is None:
@@ -400,6 +421,39 @@ class HklData:
         self.df[f"bin_{name}"] = bin_number
         self.binned_df[name] = pandas.DataFrame(dict(d_max=d_max_all, d_min=d_min_all), index=list(range(binner.size)))
     # setup_binning()
+
+    def merge_sparse_outer_bins(self, name, valid_est_mask, min_per_bin, keep_inner=3):
+        bins = [[i, sel, float(self.binned_df[name].loc[i, "d_max"]), float(self.binned_df[name].loc[i, "d_min"])]
+                for i, sel in self._bin_and_indices[name]]
+        min_keep = max(1, int(keep_inner))
+        if len(bins) <= min_keep:
+            return len(bins)
+        merged = False
+        i = len(bins) - 1
+        while i >= min_keep and len(bins) > min_keep:
+            n_est_i = int(numpy.sum(valid_est_mask[bins[i][1]]))
+            if n_est_i < min_per_bin:
+                bins[i - 1][1] = numpy.sort(numpy.concatenate([bins[i - 1][1], bins[i][1]]))
+                bins[i - 1][2] = max(bins[i - 1][2], bins[i][2])
+                bins[i - 1][3] = min(bins[i - 1][3], bins[i][3])
+                bins.pop(i)
+                merged = True
+            i -= 1
+        if merged:
+            bin_num = numpy.zeros(len(self.df.index), dtype=numpy.int32)
+            new_list = []
+            d_max_all, d_min_all = [], []
+            for new_i, (_, sel, dmax_b, dmin_b) in enumerate(bins):
+                bin_num[sel] = new_i
+                new_list.append((new_i, sel))
+                d_max_all.append(dmax_b)
+                d_min_all.append(dmin_b)
+            self._bin_and_indices[name] = new_list
+            self.df[f"bin_{name}"] = bin_num
+            self.binned_df[name] = pandas.DataFrame(dict(d_max=d_max_all, d_min=d_min_all), index=list(range(len(bins))))
+            logger.writeln(f"Merged sparse outer {name} bin(s): n_bins reduced to {len(bins)}")
+        return len(bins)
+    # merge_sparse_outer_bins()
 
     def setup_relion_binning(self, name, sort=False):
         max_edge = max(self.cell.parameters[:3])
