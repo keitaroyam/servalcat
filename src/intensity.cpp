@@ -895,8 +895,10 @@ struct IntensityIntegrator {
     // 4. Joint damped Fisher-scoring optimization across active bins
     //    Regularize in terms of physical logit(sigma_A^2) = tau_a = 2*u_{0,a} + u_{S,ref,a} - u_{S,a}
     //    and normalized error scale u_{S,a} - u_{S,ref,a}, weighted purely by sigma(I)-free n_eff_sigfree.
-    constexpr double del_pair_w = 10.0, del_anc_w = 0.5;
-    std::vector<double> lam_pair_tau(n_act > 1 ? n_act - 1 : 0, 0.0);
+    // Baseline lam_pair_tau = 1.0 keeps smooth cross-bin coupling on tau = logit(sigma_A^2),
+    // preventing S -> 0 (tau -> +inf, where d(-LL)/d(ln S) = O(S) -> 0) when sigIo is overestimated.
+    constexpr double del_pair_w = 10.0, del_anc_w = 0.5, base_lam_pair_tau = 1.0;
+    std::vector<double> lam_pair_tau(n_act > 1 ? n_act - 1 : 0, base_lam_pair_tau);
     std::vector<double> lam_pair_S(n_act > 1 ? n_act - 1 : 0, 0.0);
     std::vector<double> lam_mono_tau(n_act > 1 ? n_act - 1 : 0, 0.0);
     for (size_t a = 0; a + 1 < n_act; ++a) {
@@ -905,7 +907,7 @@ struct IntensityIntegrator {
       const double s2_next = (s2_bin.size() == n_bins) ? s2_bin[b_next] : 0.0;
       const double tau_thresh = (s2_next > 0.06) ? 25.0 : 12.0;
       if (np < tau_thresh)
-        lam_pair_tau[a] = 4.0 * sq(1.0 - np / tau_thresh);
+        lam_pair_tau[a] = base_lam_pair_tau + 4.0 * sq(1.0 - np / tau_thresh);
       if (np < 12.0)
         lam_pair_S[a] = 4.0 * sq(1.0 - np / 12.0);
       if (s2_next > 0.06 && np < 28.0)

@@ -319,7 +319,7 @@ class LsqScale:
         self.use_int = use_int
         self.hkldata = hkldata
         sig_col = "SIGI" if use_int else "SIGFP"
-        self.sigobs = hkldata.df[sig_col].to_numpy(copy=True) if sig_col in hkldata.df else None
+        self.sigobs = hkldata.df[sig_col].to_numpy(dtype=float, copy=True) if sig_col in hkldata.df else None
         self.use_unbiased_int = bool(use_int and self.sigobs is not None)
         if sigma_cutoff is not None and (not self.use_unbiased_int or sigma_cutoff > 0):
             if use_int:
@@ -335,7 +335,7 @@ class LsqScale:
         else:
             self.sel = numpy.isfinite(hkldata.df["I" if use_int else "FP"].to_numpy())
             self.labcut = ""
-        self.obs = hkldata.df["I" if use_int else "FP"].to_numpy(copy=True)
+        self.obs = hkldata.df["I" if use_int else "FP"].to_numpy(dtype=float, copy=True)
         self.obs[~self.sel] = numpy.nan
         self.calc = [x for x in fc_list]
         self.s2mat = hkldata.ssq_mat()
@@ -343,9 +343,6 @@ class LsqScale:
         self.adpdirs = utils.model.adp_constraints(hkldata.sg.operations(), hkldata.cell, tr0=True)
         self.twin_data = twin_data
         self._int_denom = None
-        self._int_c_scale = 1.0
-        self._int_f_rms = 1.0
-        self._int_l2_stage = False
         self._amp_scale = 1.0
         if use_int and not self.use_unbiased_int:
             self.sqrt_obs = numpy.sqrt(self.obs)
@@ -390,17 +387,16 @@ class LsqScale:
         kani = numpy.exp(numpy.clip(numpy.dot(-B, self.s2mat), -50., 50.))
         return self.k_trans(x[0]) * kani * fc
 
-    def _update_irls_scales(self, x, l2_stage=False, c_mod=0.35):
+    def _update_irls_scales(self, x):
         y = self.scaled_fc(x)
+        # 1.0 unit of model structure factor in obs units (since y = k * kani * fc)
+        self._amp_scale = max(float(self.k_trans(x[0])), 1e-30 if self.use_unbiased_int else 1e-12)
         if self.use_unbiased_int:
             y2_sel = y[self.sel]**2
-            self._int_denom = numpy.sqrt(2.0 * y2_sel + 2.0 * self.sigobs[self.sel])
-            self._int_f_rms = max(float(numpy.sqrt(numpy.mean(y2_sel))), 1e-12)
-            self._int_c_scale = c_mod * self._int_f_rms
-            self._int_l2_stage = l2_stage
-        else:
-            # 1.0 unit of model structure factor in obs units (since y = k * kani * fc)
-            self._amp_scale = max(float(self.k_trans(x[0])), 1e-12)
+            sig_sel = self.sigobs[self.sel]
+            i_rms = max(float(numpy.mean(y2_sel)), 1e-60)
+            # Amplitude-equivalent Jacobian (2*y) at high SNR with smooth 1/sigI^2 weighting at low SNR
+            self._int_denom = numpy.sqrt(numpy.maximum(4.0 * y2_sel + (sig_sel**2) / i_rms, 1e-60))
 
     def target(self, x):
         y = self.scaled_fc(x)
@@ -408,10 +404,11 @@ class LsqScale:
             if self._int_denom is None:
                 self._update_irls_scales(x)
             d = (self.obs[self.sel] - y[self.sel]**2) / self._int_denom
-            if self.func_type == "sq" or self._int_l2_stage:
-                return 0.5 * numpy.sum((d / self._int_f_rms)**2)
+            s = self._amp_scale
+            if self.func_type == "sq":
+                return 0.5 * numpy.sum((d / s)**2)
             elif self.func_type == "log_cosh":
-                return numpy.sum(gemmi.log_cosh(d / self._int_c_scale))
+                return numpy.sum(gemmi.log_cosh(d / s))
             else:
                 raise RuntimeError("bad func_type")
 
@@ -438,10 +435,11 @@ class LsqScale:
                 self._update_irls_scales(x)
             dfdy = numpy.full_like(y, numpy.nan)
             d = (self.obs[self.sel] - y[self.sel]**2) / self._int_denom
-            if self.func_type == "sq" or self._int_l2_stage:
-                dfdy2_sel = -d / (self._int_denom * self._int_f_rms**2)
+            s = self._amp_scale
+            if self.func_type == "sq":
+                dfdy2_sel = -d / (self._int_denom * s**2)
             else:
-                dfdy2_sel = -numpy.tanh(d / self._int_c_scale) / (self._int_denom * self._int_c_scale)
+                dfdy2_sel = -numpy.tanh(d / s) / (self._int_denom * s)
             dfdy[self.sel] = 2.0 * y[self.sel] * dfdy2_sel
         else:
             diff = (self.sqrt_obs - y) if self.use_int else (self.obs - y)
@@ -485,15 +483,17 @@ class LsqScale:
             y_sel = y[self.sel]
             g_sel = g[self.sel, :] * (2.0 * y_sel[:, None])
             d = (self.obs[self.sel] - y_sel**2) / self._int_denom
-            if self.func_type == "sq" or self._int_l2_stage:
-                dfdy = -d / (self._int_denom * self._int_f_rms**2)
-                dfdy2 = numpy.full_like(d, 1.0) / (self._int_denom**2 * self._int_f_rms**2)
+            s = self._amp_scale
+            denom_s = self._int_denom * s
+            if self.func_type == "sq":
+                dfdy = -d / (self._int_denom * s**2)
+                dfdy2 = numpy.full_like(d, 1.0) / (denom_s**2)
             elif self.func_type == "log_cosh":
-                u = d / self._int_c_scale
+                u = d / s
                 tanh_u = numpy.tanh(u)
-                dfdy = -tanh_u / (self._int_denom * self._int_c_scale)
+                dfdy = -tanh_u / denom_s
                 w = numpy.divide(tanh_u, u, out=numpy.ones_like(u), where=numpy.abs(u) > 1e-8)
-                dfdy2 = numpy.maximum(w, 1e-4) / ((self._int_denom * self._int_c_scale)**2)
+                dfdy2 = numpy.maximum(w, 1e-4) / (denom_s**2)
             else:
                 raise RuntimeError("bad func_type")
             g = g_sel
@@ -516,7 +516,8 @@ class LsqScale:
         H = numpy.dot(g.T, g * dfdy2[:,None])
         # preconditioning
         h_diag = numpy.diag(H)
-        h_diag_safe = numpy.where(h_diag > 1e-12, h_diag, 1.0)
+        h_floor = 1e-300 if self.use_unbiased_int else 1e-12
+        h_diag_safe = numpy.where(h_diag > h_floor, h_diag, 1.0)
         d_inv = 1.0 / numpy.sqrt(h_diag_safe)
         H_scaled = d_inv[:, None] * H * d_inv[None, :]
         g = numpy.sum(dfdy[:,None] * g, axis=0)
@@ -528,7 +529,8 @@ class LsqScale:
         # check parameters violating bounds
         mask = numpy.zeros(len(x), dtype=bool)
 
-        if self.k_trans(x[0]) <= 1e-8 and dx[0] < 0:
+        k_min = 0.0 if self.use_unbiased_int else 1e-8
+        if self.k_trans(x[0]) <= k_min and dx[0] < 0:
             mask[0] = True
         if x[1] <= self.b_min and dx[1] < 0:
             mask[1] = True
@@ -653,23 +655,31 @@ class LsqScale:
                     if max_exp > 25.0:
                         x_vec[2:nadp+2] *= 25.0 / max_exp
 
+            def _step_norm(step, x_ref):
+                r = numpy.abs(step)
+                if self.use_unbiased_int:
+                    r = r.copy()
+                    r[0] = abs(float(self.k_trans_der(x_ref[0]) * step[0])) / max(abs(float(self.k_trans(x_ref[0]))), 1e-30)
+                return float(numpy.max(r))
+
             x = numpy.array(x0, dtype=float)
             _clamp_aniso_x(x)
             n_outer = (6 if self.func_type == "log_cosh" else 4) if self.use_unbiased_int else (3 if self.func_type == "log_cosh" else 1)
             n_inner = 25 if self.use_unbiased_int else 40
             for outer in range(n_outer):
                 x_outer_start = x.copy()
-                self._update_irls_scales(x, l2_stage=(self.use_unbiased_int and self.func_type == "log_cosh" and outer == 0))
+                self._update_irls_scales(x)
                 for i in range(n_inner):
                     x_ini = x.copy()
                     f0 = f1 = self.target(x)
                     dx = self.calc_shift(x)
-                    if numpy.max(numpy.abs(dx)) < 1e-6:
+                    if _step_norm(dx, x_ini) < 1e-6:
                         break
                     for s in (1, 0.5, 0.25, 0.125):
                         shift = dx * s
                         x = x_ini + shift
-                        if self.k_trans(x[0]) <= 0: x[0] = max(x_ini[0] * 0.5, 1e-8)
+                        if self.k_trans(x[0]) <= 0:
+                            x[0] = max(x_ini[0] * 0.5, 1e-30 if self.use_unbiased_int else 1e-8)
                         if x[1] < self.b_min:
                             x[1] = self.b_min
                         _clamp_aniso_x(x)
@@ -685,7 +695,7 @@ class LsqScale:
                         break
                     if 0 <= (f0 - f1) / max(abs(f0), 1.0) < 1e-7:
                         break
-                if outer >= 1 and numpy.max(numpy.abs(x - x_outer_start)) < 1e-5:
+                if outer >= 1 and _step_norm(x - x_outer_start, x_outer_start) < 1e-5:
                     break
             res_x = x
             self.stats["fun"] = f1

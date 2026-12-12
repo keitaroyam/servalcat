@@ -87,8 +87,8 @@ class XtalTests(unittest.TestCase):
                                       rtol=1e-2)
         numpy.testing.assert_allclose(hkldata.binned_df["ml"].D1, 1.0, rtol=1e-5)
         numpy.testing.assert_allclose(hkldata.binned_df["ml"].S,
-                                      [67.682414, 63.737851, 52.117235, 62.47904 , 54.774844,
-                                       83.194533, 87.231342, 70.089391, 64.788622, 34.69287],
+                                      [62.142032, 65.630876, 56.240723, 63.219252, 51.310724,
+                                       82.216481, 92.410988, 70.899169, 63.864277, 33.416158],
                                       rtol=1e-2)
 
     def test_sigmaa_int_solvent(self):
@@ -106,6 +106,49 @@ class XtalTests(unittest.TestCase):
         self.assertTrue(numpy.all(numpy.isfinite(d1)) and numpy.all((d1 > 1e-4) & (d1 < 3.0)))
         self.assertTrue(numpy.all(numpy.isfinite(s)) and numpy.all(s > 0))
         self.assertLess(d1[-1], d0[-1])
+
+    def test_lsqscale_int_grad_and_scale_equivariance(self):
+        hklin = os.path.join(root, "1l2h", "1l2h.mtz.gz")
+        xyzin = os.path.join(root, "1l2h", "1l2h.cif.gz")
+        hkldata, st, fc_labs, _, _ = sigmaa.process_input(
+            hklin=hklin, labin=["IMEAN", "SIGIMEAN", "FreeR_flag"],
+            n_bins_ml=8, free=0, xyzin=xyzin)
+        d_min = hkldata.d_min_max()[0]
+        sigmaa.update_fc(st, fc_labs, d_min=d_min, monlib=None, source="xray", mott_bethe=False, hkldata=hkldata)
+        fmask = sigmaa.calc_Fmask(st, d_min, hkldata.miller_array(), False)
+        fc_list = [hkldata.df[fc_labs[0]].to_numpy(), fmask]
+
+        for ft in ("log_cosh", "sq"):
+            lsq = sigmaa.LsqScale(func_type=ft)
+            lsq.set_data(hkldata, fc_list, use_int=True, sigma_cutoff=0)
+            x0 = numpy.array([0.39, 1.5] + [0.5] * lsq.adpdirs.shape[0] + [0.42, 55.0], dtype=float)
+            lsq._update_irls_scales(x0)
+            ader = lsq.grad(x0)
+            nder = numpy.zeros_like(x0)
+            for i in range(len(x0)):
+                ei = 1e-6 * max(1.0, abs(float(x0[i])))
+                xp, xm = x0.copy(), x0.copy()
+                xp[i] += ei
+                xm[i] -= ei
+                nder[i] = (lsq.target(xp) - lsq.target(xm)) / (2.0 * ei)
+            numpy.testing.assert_allclose(ader, nder, rtol=1e-6)
+
+        lsq_ref = sigmaa.LsqScale(func_type="log_cosh")
+        lsq_ref.set_data(hkldata, fc_list, use_int=True, sigma_cutoff=0)
+        lsq_ref.scale(b_min=-10.0)
+        import copy
+        for alpha in (1e-8, 1e8):
+            hk_sc = copy.deepcopy(hkldata)
+            hk_sc.df["I"] = hk_sc.df["I"].astype(float) * alpha
+            hk_sc.df["SIGI"] = hk_sc.df["SIGI"].astype(float) * alpha
+            lsq_sc = sigmaa.LsqScale(func_type="log_cosh")
+            lsq_sc.set_data(hk_sc, fc_list, use_int=True, sigma_cutoff=0)
+            lsq_sc.scale(b_min=-10.0)
+            numpy.testing.assert_allclose(lsq_sc.k_overall / numpy.sqrt(alpha), lsq_ref.k_overall, rtol=1e-4)
+            numpy.testing.assert_allclose(lsq_sc.b_iso, lsq_ref.b_iso, atol=1e-3)
+            numpy.testing.assert_allclose(lsq_sc.k_sol, lsq_ref.k_sol, atol=1e-3)
+            numpy.testing.assert_allclose(lsq_sc.b_sol, lsq_ref.b_sol, rtol=1e-3)
+            numpy.testing.assert_allclose(lsq_sc.b_aniso.elements_pdb(), lsq_ref.b_aniso.elements_pdb(), atol=1e-3)
 
     def test_int_expected_der2_pade(self):
         from servalcat import ext
