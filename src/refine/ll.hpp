@@ -920,16 +920,19 @@ struct LL{
   }
 
   // Completeness-aware coordinate-free master radial tables T_{l,p}(D, B)
-  // for distance-dependent non-diagonal Fisher matrix elements.
+  // for distance-dependent non-diagonal Fisher matrix elements
   template <typename Table, bool is_neutron=false>
   void make_fisher_table_nondiag(const std::vector<double> &svals,
                                  const std::vector<double> &yvals,
                                  double b_step=2.0,
                                  bool include_x_b_q=false,
                                  double d_max=0.0,
-                                 double d_tol=0.02,
-                                 int n_s=160) {
+                                 double d_tol=-1.0,
+                                 int n_s=160,
+                                 bool taper=true) {
     assert(svals.size() == yvals.size());
+    if (d_tol < 0.)
+      d_tol = taper ? 0.005 : 0.02;
     nd_tables.clear();
     nondiag_spmat.resize(params->n_params(), params->n_params());
     nondiag_spmat.setZero();
@@ -974,7 +977,8 @@ struct LL{
     }
 
     const double d_min_eff = 1. / s_max;
-    const double d_max_cap = (d_max > 0.) ? d_max : std::clamp(1.8 * d_min_eff, 4.0, 6.0);
+    const double d_max_cap = (d_max > 0.) ? d_max
+      : (taper ? std::clamp(2.1 * d_min_eff, 5.0, 6.2) : std::clamp(1.8 * d_min_eff, 4.0, 6.0));
     const int n_d = std::max(2, static_cast<int>(std::ceil(d_max_cap / 0.02)) + 1);
     const double d_step = d_max_cap / (n_d - 1);
 
@@ -1036,13 +1040,21 @@ struct LL{
     const double twopi = 2. * gemmi::pi();
     for (int id = 0; id < n_d; ++id) {
       const double D = id * d_step;
+      double w_taper = 1.0;
+      if (taper && d_max_cap > 0.) {
+        // Wendland C^2 compactly supported PD radial function on R^3 (Wendland 1995, doi: 10.1007/BF02123482)
+        // for PSD-preserving sparse kernel tapering
+        const double u = std::min(1.0, D / d_max_cap);
+        const double om = 1.0 - u;
+        w_taper = sq(sq(om)) * (4.0 * u + 1.0);
+      }
       for (int m = 0; m < M; ++m) {
         const auto jt = regularized_j_bessel(twopi * D * s_grid[m]);
-        if (need_j0) J0(id, m) = jt[0];
-        if (need_j1) J1(id, m) = jt[1];
-        if (need_j2) J2(id, m) = jt[2];
-        if (need_j3) J3(id, m) = jt[3];
-        if (need_j4) J4(id, m) = jt[4];
+        if (need_j0) J0(id, m) = w_taper * jt[0];
+        if (need_j1) J1(id, m) = w_taper * jt[1];
+        if (need_j2) J2(id, m) = w_taper * jt[2];
+        if (need_j3) J3(id, m) = w_taper * jt[3];
+        if (need_j4) J4(id, m) = w_taper * jt[4];
       }
     }
 

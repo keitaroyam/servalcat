@@ -710,8 +710,12 @@ refine:
                 ("Q1X2", slice(q0, q0 + 1), slice(3, 6)),
             ]
             for name, s1, s2 in slices:
-                a_blk, e_blk = h_ana[s1, s2], h_fd[s1, s2]
-                denom = max(numpy.linalg.norm(e_blk), 0.1)
+                d_min_eff = float(hkldata.d_spacings().min())
+                d_max_cap = min(6.2, max(5.0, 2.1 * d_min_eff))
+                u = min(1.0, float(numpy.linalg.norm(r_vec)) / d_max_cap)
+                w_taper = ((1.0 - u) ** 4) * (4.0 * u + 1.0)
+                a_blk, e_blk = h_ana[s1, s2], w_taper * h_fd[s1, s2]
+                denom = max(numpy.linalg.norm(e_blk), 0.1 * w_taper)
                 self.assertLess(numpy.linalg.norm(a_blk - e_blk) / denom, 0.06,
                                 msg=f"adp_mode={adp_mode} block={name}")
 
@@ -747,8 +751,13 @@ refine:
         ll_n = refine_xtal_mod.LL_Xtal(hkldata_n, 0, st_n, gemmi.MonLib(), source="neutron",
                                        use_solvent=0, use_in_target="all", is_int=False,
                                        fisher="nondiag_all")
-        h_ana_n, h_fd_n = avg_fd_hessian(ll_n, params_n, st_n, numpy.array([0.55, -0.62, 0.70]),
+        r_vec_n = numpy.array([0.55, -0.62, 0.70])
+        h_ana_n, h_fd_n = avg_fd_hessian(ll_n, params_n, st_n, r_vec_n,
                                          use_sym_mate=False, n_samples=20)
+        d_min_eff_n = float(hkldata_n.d_spacings().min())
+        d_max_cap_n = min(6.2, max(5.0, 2.1 * d_min_eff_n))
+        u_n = min(1.0, float(numpy.linalg.norm(r_vec_n)) / d_max_cap_n)
+        w_taper_n = ((1.0 - u_n) ** 4) * (4.0 * u_n + 1.0)
         # Parameter layout: X(0..6), B(6..8), Q(8..10), D(10..11 for H atom)
         for name, s1, s2 in [
             ("XX", slice(0, 3), slice(3, 6)),
@@ -757,9 +766,19 @@ refine:
             ("B1D2", slice(6, 7), slice(10, 11)),
             ("X1D2", slice(0, 3), slice(10, 11)),
         ]:
-            a_blk, e_blk = h_ana_n[s1, s2], h_fd_n[s1, s2]
-            self.assertLess(numpy.linalg.norm(a_blk - e_blk) / max(numpy.linalg.norm(e_blk), 1e-3), 0.05,
+            a_blk, e_blk = h_ana_n[s1, s2], w_taper_n * h_fd_n[s1, s2]
+            self.assertLess(numpy.linalg.norm(a_blk - e_blk) / max(numpy.linalg.norm(e_blk), 1e-3 * w_taper_n), 0.05,
                             msg=f"neutron block={name}")
+
+        # Verify untapered mode (taper=False) ratio against tapered mode (taper=True)
+        s_arr_n = 1.0 / hkldata_n.d_spacings().to_numpy()
+        ll_n.ll.make_fisher_table_nondiag_n92(s_arr_n, numpy.ones_like(s_arr_n), include_x_b_q=True, taper=True)
+        ll_n.ll.fisher_nondiag_from_table_n92(include_x_b_q=True)
+        nd_tap = ll_n.ll.fisher_spmat.toarray()[0:3, 3:6]
+        ll_n.ll.make_fisher_table_nondiag_n92(s_arr_n, numpy.ones_like(s_arr_n), include_x_b_q=True, taper=False)
+        ll_n.ll.fisher_nondiag_from_table_n92(include_x_b_q=True)
+        nd_untap = ll_n.ll.fisher_spmat.toarray()[0:3, 3:6]
+        self.assertTrue(numpy.allclose(nd_tap, w_taper_n * nd_untap, rtol=2e-3, atol=1e-6))
 
         ll_n.calc_grad(params_n)
         h_internal_ns = ll_n.ll.fisher_spmat.toarray()
@@ -767,6 +786,50 @@ refine:
         ll_n.calc_grad(params_n, ns=ns_ext)
         h_external_ns = ll_n.ll.fisher_spmat.toarray()
         self.assertTrue(numpy.allclose(h_internal_ns, h_external_ns, rtol=1e-12, atol=1e-12))
+
+        # 2b) Bochner-PSD guarantee on dense low-B cluster at 2.8 A (untapered becomes indefinite, tapered stays PD)
+        st_c = gemmi.Structure()
+        st_c.spacegroup_hm = "P 1"
+        st_c.cell = gemmi.UnitCell(30.0, 30.0, 30.0, 90.0, 90.0, 90.0)
+        st_c.setup_cell_images()
+        mod_c = gemmi.Model(1)
+        ch_c = gemmi.Chain("A")
+        seq_c = 1
+        for ix in range(3):
+            for iy in range(3):
+                for iz in range(3):
+                    res = gemmi.Residue()
+                    res.name = "HOH"
+                    res.seqid = gemmi.SeqId(seq_c, " ")
+                    seq_c += 1
+                    at = gemmi.Atom()
+                    at.name = "C"
+                    at.element = gemmi.Element("C")
+                    at.b_iso = 20.0
+                    at.occ = 1.0
+                    at.pos = gemmi.Position(10.0 + 1.85 * ix, 10.0 + 1.85 * iy, 10.0 + 1.85 * iz)
+                    res.add_atom(at)
+                    ch_c.add_residue(res)
+        mod_c.add_chain(ch_c)
+        st_c.add_model(mod_c)
+        st_c.assign_serial_numbers()
+        st_c.setup_entities()
+        params_c = RefineParams(st_c, refine_xyz=True, adp_mode=1)
+        hkls_c = gemmi.make_miller_array(st_c.cell, st_c.find_spacegroup(), 2.8)
+        s_c = numpy.array([1.0 / st_c.cell.calculate_d(h) for h in hkls_c], dtype=numpy.float64)
+        y_c = numpy.ones_like(s_c)
+        from servalcat import ext
+        ll_c = ext.LL(st_c, params_c, True)
+        ll_c.make_fisher_table_diag_direct_it92(s_c, y_c)
+        ll_c.fisher_diag_from_table_it92()
+        ll_c.make_fisher_table_nondiag_it92(s_c, y_c, taper=False)
+        ll_c.fisher_nondiag_from_table_it92()
+        eigs_untap = numpy.linalg.eigvalsh(ll_c.fisher_spmat.toarray())
+        self.assertLess(float(eigs_untap.min()), 0.0)
+        ll_c.make_fisher_table_nondiag_it92(s_c, y_c, taper=True)
+        ll_c.fisher_nondiag_from_table_it92()
+        eigs_tap = numpy.linalg.eigvalsh(ll_c.fisher_spmat.toarray())
+        self.assertGreater(float(eigs_tap.min()), 0.0)
 
         # 3) YAML config check (refine.fisher: diagonal vs nondiag vs nondiag_all)
         mtzin = os.path.join(root, "5e5z", "5e5z.mtz.gz")
