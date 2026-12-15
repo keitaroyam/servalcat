@@ -1065,15 +1065,9 @@ class Refine:
         t_cg0 = time.perf_counter()
         cg_info = {}
         if 1:
-            use_ic = False # incomplete cholesky. problematic at least in geometry optimisation case
-            logger.writeln("using cgsolve in c++, ic={}".format(use_ic))
             cgsolver = ext.CgSolve(self.geom.geom.target, None if self.ll is None else self.ll.ll)
-            if use_ic:
-                cgsolver.gamma = 0
-                cgsolver.max_gamma_cyc = 1
-            else:
-                cgsolver.gamma = self.gamma
-            dx = cgsolver.solve(weight, logger, use_ic)
+            cgsolver.gamma = self.gamma
+            dx = cgsolver.solve(weight, logger, False)
             self.gamma = cgsolver.gamma
             cg_info = dict(cgsolver.stats)
         else:

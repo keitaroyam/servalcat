@@ -854,6 +854,12 @@ refine:
                 self.assertEqual(st_f[-1]["cg"]["nnz_ll_nondiag"], 0)
             else:
                 self.assertGreater(st_f[-1]["cg"]["nnz_ll_nondiag"], 0)
+            if fmode in ("diagonal", "nondiag"):
+                self.assertEqual(st_f[-1]["cg"]["n_blocks"], 2)
+                self.assertEqual(st_f[-1]["cg"]["block_names"], ["xyz", "adp"])
+            else:
+                self.assertEqual(st_f[-1]["cg"]["n_blocks"], 1)
+                self.assertEqual(st_f[-1]["cg"]["block_names"], ["xyz+adp"])
 
     def test_scale_shifts_and_cycle_table(self):
         from servalcat.refine.refine import Refine, RefineConfig, OccGroupItem, OccGroupConstItem

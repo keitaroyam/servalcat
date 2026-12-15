@@ -1337,6 +1337,9 @@ void add_refine(nb::module_& m) {
     .def_rw("toler", &CgSolve::toler)
     .def_rw("ncycle", &CgSolve::ncycle)
     .def_rw("max_gamma_cyc", &CgSolve::max_gamma_cyc)
+    .def_rw("split_blocks", &CgSolve::split_blocks)
+    .def_rw("use_ssor", &CgSolve::use_ssor)
+    .def_rw("ssor_omega", &CgSolve::ssor_omega)
     .def_prop_ro("stats", [](const CgSolve &self) {
       nb::dict d;
       d["gamma_in"] = self.stats.gamma_in;
@@ -1344,6 +1347,10 @@ void add_refine(nb::module_& m) {
       d["n_gamma_cycles"] = self.stats.n_gamma_cycles;
       d["n_iter_total"] = self.stats.n_iter_total;
       d["n_iter_last"] = self.stats.n_iter_last;
+      d["n_iter_equiv"] = self.stats.n_iter_equiv;
+      d["n_blocks"] = self.stats.n_blocks;
+      d["block_iters"] = self.stats.block_iters;
+      d["block_names"] = self.stats.block_names;
       d["n_neg_curv"] = self.stats.n_neg_curv;
       d["n_diverge"] = self.stats.n_diverge;
       d["converged"] = self.stats.converged;
