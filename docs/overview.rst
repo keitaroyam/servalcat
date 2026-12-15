@@ -61,8 +61,9 @@ Output files:
    * ``prefix.mmcif``: refined model (mmCIF format)
    * ``prefix_expanded.pdb``: symmetry-expanded version
    * ``prefix_expanded.mmcif``: symmetry-expanded version
-   * ``prefix_diffmap.mtz``: can be auto-opened with coot. sharpened and weighted Fo map and Fo-Fc map
-   * ``prefix_diffmap_normalized_fofc.mrc``: Fo-Fc map normalised within a mask. Look at raw values
+   * ``prefix_maps.mtz``: can be opened with Coot (or via ``coot --script prefix_coot.py``). Sharpened and weighted Fo map and Fo-Fc map
+   * ``prefix_normalized_fo.mrc``: sharpened and weighted Fo map normalised within a mask
+   * ``prefix_normalized_fofc.mrc``: Fo-Fc map normalised within a mask. Look at raw values
 
 Fo-Fc map calculation
 ~~~~~~~~~~~~~~~~~~~~~
@@ -108,7 +109,7 @@ Command examples for crystallography
 
 Refinement
 ~~~~~~~~~~
-To perform crystallographic refinement with Servalcat, it is necessary to specify an input model (PDB, mmCIF or smCIF), diffraction data (MTZ or CIF format) and type radiation source (xray, neutron or electron).
+To perform crystallographic refinement with Servalcat, it is necessary to specify an input model (PDB, mmCIF or smCIF), diffraction data (MTZ or CIF format) and radiation source type (``xray``, ``neutron``, ``electron``, or ``custom``).
 
 .. code-block:: console
 

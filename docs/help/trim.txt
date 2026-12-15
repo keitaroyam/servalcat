@@ -4,12 +4,12 @@ usage: servalcat trim [-h] [--maps MAPS [MAPS ...]] [--mask MASK]
                       [--no_expand_ncs] [--padding PADDING]
                       [--mask_cutoff MASK_CUTOFF] [--noncubic] [--noncentered]
                       [--no_shift] [--no_shift_keep_cell]
-                      [--force_cell FORCE_CELL FORCE_CELL FORCE_CELL FORCE_CELL FORCE_CELL FORCE_CELL]
+                      [--force_cell a b c alpha beta gamma]
                       [--disable_cell_check] [--shifts SHIFTS]
 
 Trim maps and shift models into a small new box.
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
   --maps MAPS [MAPS ...]
                         Input map file(s)
@@ -28,7 +28,7 @@ optional arguments:
   --no_shift            If specified resultant maps will have shifted origin
                         and overlap with the input maps.
   --no_shift_keep_cell  Keep original unit cell when --no_shift is given
-  --force_cell FORCE_CELL FORCE_CELL FORCE_CELL FORCE_CELL FORCE_CELL FORCE_CELL
+  --force_cell a b c alpha beta gamma
                         Use specified unit cell parameter
   --disable_cell_check  Turn off unit cell consistency test
   --shifts SHIFTS       Specify shifts.json to use precalculated parameters

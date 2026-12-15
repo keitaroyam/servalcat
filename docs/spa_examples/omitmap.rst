@@ -63,12 +63,12 @@ Here is the command to calculate the :math:`F_{\rm o}-F_{\rm c}` map:
 * ``--halfmaps`` should be unsharpened and unweighted half maps (you used the same half maps for refinement).
 * ``--mask`` (not ``--mask_for_fofc``) is used for FSC weighting and normalisation of map values.
 * ``--resolution`` likewise, it is always good to specify a bit higher resolution than the global one (as determined by the FSC=0.143 criterion).
-* ``-o`` is the prefix of the output file name. Default is ``diffmap``, which would overwrite the file written by ``refine_spa_norefmac`` job if you run in the same directory.
+* ``-o`` is the prefix of the output file names (default: ``diffmap``, writing ``diffmap_maps.mtz``, ``diffmap_normalized_fofc.mrc``, etc.).
 
 
 Check omit map with Coot
 ~~~~~~~~~~~~~~~~~~~~~~~~
-Open ``refined.pdb`` and Auto-open ``diffmap_omit.mtz`` in Coot.
+Open ``refined.pdb`` and Auto-open ``diffmap_omit_maps.mtz`` in Coot.
 In Display Manager, turn off the ``FWT PHWT`` map and adjust the contour level of the ``DELFWT PHDELWT`` map (this is :math:`F_{\rm o}-F_{\rm c}` map).
 Then you see:
 
@@ -77,7 +77,7 @@ Then you see:
     :scale: 30%
 
 Here at the top, "4.000 e/A^3 (11.87rmsd)" is shown. You may think this is contoured at 11.87σ, but no, this is actually at 4σ. In Coot, a value outside the brackets is a raw map value (ignore e/A^3 or V unit!). See `above <#normalisation-within-mask>`_ also.
-Note that this normalisation within the mask only happens when ``--mask`` is given.
+Note that if ``--mask`` is not given, ``servalcat fofc`` falls back to a model-derived mask (``--mask_radius``, default 3 Å) for normalisation.
 
 Check omit map with PyMOL
 ~~~~~~~~~~~~~~~~~~~~~~~~~

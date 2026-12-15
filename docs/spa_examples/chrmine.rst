@@ -18,7 +18,7 @@ We need the pdb (or mmcif) file, half maps and mask:
 
 Run refinement from command-line
 --------------------------------
-Servalcat's refinement pipeline is available through the refine_spa_norefmac subcommand. It is important to run this command in a new directory, as it creates a lot of files with fixed names by default.
+Servalcat's refinement pipeline is available through the ``refine_spa_norefmac`` subcommand. It is important to run this command in a new directory, as it creates a lot of files with fixed names by default.
 
 .. code-block:: console
 
@@ -52,7 +52,7 @@ In case you want to know what Servalcat does in the pipeline:
 
 #. Expand the final model with symmetry (refined_expanded.pdb)
 #. Calculate map-model FSC (half map 1/2 separately, when ``--cross_validation`` is requested)
-#. Calculate sharpened and weighted Fo and Fo-Fc maps (refined_diffmap.mtz, refined_diffmap_normalized_fo.mrc, refined_diffmap_normalized_fofc.mrc)
+#. Calculate sharpened and weighted Fo and Fo-Fc maps (refined_maps.mtz, refined_normalized_fo.mrc, refined_normalized_fofc.mrc)
     * With ``--cross_validation``, only half map 1 is used for these maps. Half map 2 is only used to derive the weights.
     
 #. Show final summary
@@ -79,11 +79,14 @@ Final summary is like this:
                  If you want to change the weight, give larger (looser restraints)
                  or smaller (tighter) value to --weight=.
              
-    Open refined model and refined_diffmap.mtz with COOT:
+    Open refined model and refined_maps.mtz with COOT:
     coot --script refined_coot.py
 
+    Open refined model, map and difference map with ChimeraX/ISOLDE:
+    chimerax refined_chimerax.cxc
+
     List Fo-Fc map peaks in the ASU:
-    servalcat util map_peaks --map refined_diffmap_normalized_fofc.mrc --model refined.pdb --abs_level 4.0
+    servalcat util map_peaks --map refined_normalized_fofc.mrc --model refined.pdb --abs_level 4.0
     =============================================================================
 
 .. _chrmine-check-fsc:
@@ -132,7 +135,7 @@ The Fo-Fc map might reveal interesting features. The image below shows putative 
     :align: center
     :scale: 40%
 
-For other graphics programs like Chimera or PyMOL, open refined_diffmap_normalized_fo.mrc and refined_diffmap_normalized_fofc.mrc for Fo and Fo-Fc maps, respectively. PyMOL by default scales maps by their "sigma”. Before opening MRC files, run ``set normalize_ccp4_maps, off`` to disable this behaviour.
+For other graphics programs like Chimera or PyMOL, open refined_normalized_fo.mrc and refined_normalized_fofc.mrc for Fo and Fo-Fc maps, respectively. PyMOL by default scales maps by their "sigma”. Before opening MRC files, run ``set normalize_ccp4_maps, off`` to disable this behaviour.
 
 Run Molprobity
 ~~~~~~~~~~~~~~

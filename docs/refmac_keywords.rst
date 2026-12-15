@@ -76,7 +76,7 @@ CHIRal <wchiral>
    Default: 1.0. The chirality sigma is effectively divided by this number.
 
 [VDWr | VANDerwaal | NONBonding] <wvdwr>
-   Default: 1.0. The nonbonding interaction sigma is effectively divided by this number.
+   Default: 2.0. The nonbonding interaction sigma is effectively divided by this number.
 
 
 Controlling restraints

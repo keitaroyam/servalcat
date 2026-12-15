@@ -4,9 +4,9 @@ usage: servalcat fofc [-h] [--halfmaps HALFMAPS HALFMAPS | --map MAP]
                       [-m MASK] [-r MASK_RADIUS] [--no_check_mask_with_model]
                       [-B B] [--half1_only] [--normalized_map]
                       [--no_fsc_weights] [--sharpening_b SHARPENING_B]
-                      [--trim] [--trim_mtz] [--monlib MONLIB] [--omit_proton]
-                      [--omit_h_electron] [--source {electron,xray,neutron}]
-                      [-o OUTPUT_PREFIX] [--keep_charges]
+                      [--trim] [--trim_mtz] [--monlib MONLIB]
+                      [-s {electron,xray,neutron,custom}] [-o OUTPUT_PREFIX]
+                      [--keep_charges]
 
 Fo-Fc map calculation based on model and data errors
 
@@ -36,9 +36,7 @@ options:
   --trim                Write trimmed maps
   --trim_mtz            Write trimmed mtz
   --monlib MONLIB       Monomer library path. Default: $CLIBD_MON
-  --omit_proton         Omit proton from model in map calculation
-  --omit_h_electron     Omit hydrogen electrons from model in map calculation
-  --source {electron,xray,neutron}
+  -s {electron,xray,neutron,custom}, --source {electron,xray,neutron,custom}
   -o OUTPUT_PREFIX, --output_prefix OUTPUT_PREFIX
                         output file name prefix (default: diffmap)
   --keep_charges        Use scattering factor for charged atoms. Use it with

@@ -18,13 +18,14 @@ Some ionised atoms are supported. For ideal bond lengths and their sigmas, value
 
 When ``--wavelength`` is specified, the corresponding :math:`f'` and :math:`f''` values are applied, via the Cromer-Liberman algorithm as implemented in `GEMMI <https://gemmi.readthedocs.io/en/latest/scattering.html#anomalous-scattering>`__.
 During refinement, only averaged intensities/amplitudes are used.
-Anomalous difference maps are calculated using the following coefficients (when amplitudes are provided as input):
+Anomalous difference maps are calculated when separate Friedel pairs are provided (either amplitudes or intensities). For amplitudes, the map coefficients are:
 
 .. math::
     F_{\rm AN} = \frac{m \left(|F_{\rm o}^{(+)}| - |F_{\rm o}^{(-)}|\right) e^{i\alpha_{\rm c}}}{2i}, \\
-    F_{\rm DELAN} = F_{\rm AN} - \frac{\left(|F_{\rm c}^{(+)}| - |F_{\rm c}^{(-)}|\right) e^{i\alpha_{\rm c}}}{2i}.
+    F_{\rm DELAN} = F_{\rm AN} - \frac{\left(|F_{\rm c}^{(+)}| - |F_{\rm c}^{(-)}|\right) e^{i\alpha_{\rm c}}}{2i}
 
-These map coefficients are stored as FAN/PHAN and DELFAN/PHDELAN in the output mtz file.
+(when intensities are provided, posterior expected amplitudes :math:`F_{\rm est}^{(+)} - F_{\rm est}^{(-)}` are used in place of :math:`m(|F_{\rm o}^{(+)}| - |F_{\rm o}^{(-)}|)`).
+These map coefficients are stored as FAN/PHAN (and DELFAN/PHDELAN when :math:`f''` is present) in the output mtz file.
 
 Electron
 --------

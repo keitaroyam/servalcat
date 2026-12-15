@@ -83,10 +83,14 @@ Final summary would look like:
                  If you want to change the weight, give larger (looser restraints)
                  or smaller (tighter) value to --weight=.
                  
-    Open refined model and refined_diffmap.mtz with COOT:
+    Open refined model and refined_maps.mtz with COOT:
     coot --script refined_coot.py
-       
-    WARNING: --mask_for_fofc was not given, so the Fo-Fc map was not normalized.
+
+    Open refined model, map and difference map with ChimeraX/ISOLDE:
+    chimerax refined_chimerax.cxc
+
+    List Fo-Fc map peaks in the ASU:
+    servalcat util map_peaks --map refined_normalized_fofc.mrc --model refined.pdb --abs_level 4.0
     =============================================================================
 
 Check FSC
@@ -101,7 +105,7 @@ Let us open the refined model and maps with COOT:
 
     $ coot --script refined_coot.py
 
-If the maps seem noisy, it might be due to an inappropriate contour level. Increase the level until you see features. In SPA, the sigma-level is not useful because the box size is arbitrary and volumes outside the mask are all zero, leading to an underestimation of the sigma value. In this example a mask file is not available and the normalisation within a mask could not be done.
+If the maps seem noisy, it might be due to an inappropriate contour level. Increase the level until you see features. In SPA, the global sigma-level across the entire box is not useful because the box size is arbitrary and volumes outside the mask are zero, leading to an underestimation of the sigma value. Because a mask file was not provided via ``--mask_for_fofc`` in this example, Servalcat automatically constructed a 5 Å mask around the expanded model to normalise the map values.
 
 You only see one chain because this is a unique part and you only need to fix this model. If you want to see the symmetry-expanded model, open ``refined_expanded.pdb``.
 
@@ -148,7 +152,7 @@ Manually preparing ``exte dist`` lines is tedious. I actually used the following
 Using external restraints in refinement
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Use the ``--keyword_file`` option to specify the external restraint file name. Here, ``--keywords "vdwr 2"`` is specified together, which increases the weight of non-bonded interactions. At low resolution, this option can greatly reduce clashes.
+Use the ``--keyword_file`` option to specify the external restraint file name. Note that ``vdwr`` (the weight of non-bonded interactions) defaults to ``2.0`` in current versions of Servalcat; a higher value (e.g. ``--keywords "vdwr 3"``) can be specified at low resolution if stronger clash repulsion is needed.
 
 .. code-block:: console
 

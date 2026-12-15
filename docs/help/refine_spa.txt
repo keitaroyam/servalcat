@@ -1,5 +1,6 @@
 $ servalcat refine_spa_norefmac -h
-usage: servalcat refine_spa_norefmac [-h] (--halfmaps HALFMAPS HALFMAPS | --map MAP | --hklin HKLIN)
+usage: servalcat refine_spa_norefmac [-h]
+                                     (--halfmaps HALFMAPS HALFMAPS | --map MAP | --hklin HKLIN)
                                      [--pixel_size PIXEL_SIZE] [--labin LABIN] --model MODEL -d
                                      RESOLUTION [-r MASK_RADIUS] [--padding PADDING] [--no_mask]
                                      [--no_trim] [--mask_soft_edge MASK_SOFT_EDGE]
@@ -10,27 +11,28 @@ usage: servalcat refine_spa_norefmac [-h] (--halfmaps HALFMAPS HALFMAPS | --map 
                                      [--pg PG] [--twist TWIST] [--rise RISE]
                                      [--center CENTER CENTER CENTER] [--axis1 AXIS1 AXIS1 AXIS1]
                                      [--axis2 AXIS2 AXIS2 AXIS2] [--contacting_only]
-                                     [--ignore_symmetry IGNORE_SYMMETRY] [--find_links]
-                                     [--no_check_ncs_overlaps] [--no_check_ncs_map]
-                                     [--no_check_mask_with_model] [--keywords KEYWORDS [KEYWORDS ...]]
+                                     [--ignore_symmetry] [--find_links] [--no_check_ncs_overlaps]
+                                     [--no_check_ncs_map] [--no_check_mask_with_model]
+                                     [--keywords KEYWORDS [KEYWORDS ...]]
                                      [--keyword_file KEYWORD_FILE [KEYWORD_FILE ...]]
                                      [--randomize RANDOMIZE] [--ncycle NCYCLE] [--weight WEIGHT]
                                      [--no_weight_adjust]
                                      [--target_bond_rmsz_range TARGET_BOND_RMSZ_RANGE TARGET_BOND_RMSZ_RANGE]
-                                     [--adpr_weight ADPR_WEIGHT] [--ncsr] [--bfactor BFACTOR]
+                                     [--adpr_weight ADPR_WEIGHT] [--occr_weight OCCR_WEIGHT]
+                                     [--adaptive_restraint ALPHA] [--ncsr] [--bfactor BFACTOR]
                                      [--fix_xyz] [--adp {fix,iso,aniso}] [--refine_all_occ]
                                      [--max_dist_for_adp_restraint MAX_DIST_FOR_ADP_RESTRAINT]
                                      [--adp_restraint_power ADP_RESTRAINT_POWER]
                                      [--adp_restraint_exp_fac ADP_RESTRAINT_EXP_FAC]
                                      [--adp_restraint_no_long_range]
-                                     [--adp_restraint_mode {diff,kldiv}] [--refine_h]
-                                     [--source {electron,xray,neutron}] [-o OUTPUT_PREFIX]
-                                     [--cross_validation]
+                                     [--adp_restraint_mode {diff,kldiv}] [--unrestrained]
+                                     [--refine_h] [-s {electron,xray,neutron,custom}]
+                                     [-o OUTPUT_PREFIX] [--cross_validation]
                                      [--mask_for_fofc MASK_FOR_FOFC | --mask_radius_for_fofc MASK_RADIUS_FOR_FOFC]
                                      [--fsc_resolution FSC_RESOLUTION] [--keep_charges]
-                                     [--keep_entities] [--write_trajectory]
+                                     [--keep_entities] [--write_trajectory] [--config CONFIG]
 
-EXPERIMENTAL program to refine cryo-EM SPA structures
+program to refine cryo-EM SPA structures
 
 options:
   -h, --help            show this help message and exit
@@ -79,8 +81,7 @@ options:
   --axis2 AXIS2 AXIS2 AXIS2
                         Axis2 (if I: 5-fold, O: 4-fold, T: 3-fold, Dn: 2-fold)
   --contacting_only     Filter out non-contacting strict NCS copies
-  --ignore_symmetry IGNORE_SYMMETRY
-                        Ignore symmetry information (MTRIX/_struct_ncs_oper) in the model file
+  --ignore_symmetry     Ignore symmetry information (MTRIX/_struct_ncs_oper) in the model file
   --find_links          Automatically add links
   --no_check_ncs_overlaps
                         Disable model overlap test due to strict NCS
@@ -100,6 +101,11 @@ options:
                         Bond rmsz range for weight adjustment (default: [0.5, 1.0])
   --adpr_weight ADPR_WEIGHT
                         ADP restraint weight (default: 1.000000)
+  --occr_weight OCCR_WEIGHT
+                        Occupancy restraint weight (default: 0.000000)
+  --adaptive_restraint ALPHA
+                        Scale target by (1 + ALPHA * z^2). Only applies to bond, angle, plane,
+                        torsion, and vdw.
   --ncsr                Use local NCS restraints
   --bfactor BFACTOR     reset all atomic B values to the specified value
   --fix_xyz             Fix atomic coordinates
@@ -111,10 +117,12 @@ options:
   --adp_restraint_exp_fac ADP_RESTRAINT_EXP_FAC
   --adp_restraint_no_long_range
   --adp_restraint_mode {diff,kldiv}
+  --unrestrained        No positional restraints
   --refine_h            Refine hydrogen against data (default: only restraints apply)
-  --source {electron,xray,neutron}
+  -s {electron,xray,neutron,custom}, --source {electron,xray,neutron,custom}
   -o OUTPUT_PREFIX, --output_prefix OUTPUT_PREFIX
-  --cross_validation    Run cross validation. Only "throughout" mode is available (no "shake" mode)
+  --cross_validation    Run cross validation. Only "throughout" mode is available (no "shake"
+                        mode)
   --mask_for_fofc MASK_FOR_FOFC
                         Mask file for Fo-Fc map calculation
   --mask_radius_for_fofc MASK_RADIUS_FOR_FOFC
@@ -124,3 +132,4 @@ options:
   --keep_charges        Use scattering factor for charged atoms. Use it with care.
   --keep_entities       Do not override entities
   --write_trajectory    Write all output from cycles
+  --config CONFIG       Config file (.yaml)
