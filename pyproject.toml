@@ -22,6 +22,9 @@ external-gemmi = ["gemmi==0.7.5"]
 
 [project.scripts]
 servalcat = "servalcat.__main__:main"
+servalcat_refine_xtal = "servalcat.__main__:servalcat_refine_xtal"
+servalcat_refine_spa  = "servalcat.__main__:servalcat_refine_spa"
+servalcat_refine_geom = "servalcat.__main__:servalcat_refine_geom"
 refmacat  = "servalcat.refmac.refmac_wrapper:command_line"
 
 [tool.scikit-build]

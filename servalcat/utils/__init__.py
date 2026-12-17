@@ -14,7 +14,6 @@ from . import model
 from . import maps
 from . import refmac
 from . import restraints
-from . import commands
 
 def make_loggraph_str(df, main_title, title_labs, s2=None, float_format=None):
     if s2 is not None:

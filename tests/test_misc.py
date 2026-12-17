@@ -36,6 +36,26 @@ class RestrTests(unittest.TestCase):
         os.remove(tmpf)
 
     # test_merge_dict()
+
+    def test_standalone_dispatch(self):
+        import io
+        import contextlib
+        import servalcat.__main__ as cli
+
+        for name in ("servalcat_refine_xtal", "servalcat_refine_spa", "servalcat_refine_geom"):
+            fn = getattr(cli, name)
+            buf = io.StringIO()
+            orig_argv = sys.argv[:]
+            try:
+                sys.argv = [name, "-h"]
+                with contextlib.redirect_stdout(buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        fn()
+                self.assertEqual(cm.exception.code, 0)
+                self.assertIn(f"usage: {name}", buf.getvalue())
+            finally:
+                sys.argv = orig_argv
+    # test_standalone_dispatch()
         
 # class RestrTests
 
