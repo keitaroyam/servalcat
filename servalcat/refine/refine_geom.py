@@ -15,6 +15,7 @@ import servalcat # for version
 from servalcat.utils import logger
 from servalcat import utils
 from servalcat.refine.refine import RefineParams, Geom, Refine, convert_stats_to_dicts, update_meta, print_h_options, load_config
+from servalcat.refine.html_report import write_html_report
 from servalcat.refmac import refmac_keywords
 
 def add_arguments(parser):
@@ -168,8 +169,8 @@ def refine_geom(model_in, monomer_dir, cif_files, h_change, ncycle, output_prefi
                                                        refmackwds=refmackwds)
     except RuntimeError as e:
         raise SystemExit("Error: {}".format(e))
-    utils.restraints.find_and_fix_links(st, monlib, find_metal_links=find_links,
-                                        add_found=find_links) # should remove unknown id here?
+    link_info = utils.restraints.find_and_fix_links(st, monlib, find_metal_links=find_links,
+                                                    add_found=find_links) # should remove unknown id here?
     try:
         topo, _ = utils.restraints.prepare_topology(st, monlib, h_change=h_change,
                                                     check_hydrogen=(h_change==gemmi.HydrogenChange.NoChange),
@@ -193,6 +194,9 @@ def refine_geom(model_in, monomer_dir, cif_files, h_change, ncycle, output_prefi
     utils.fileio.write_model(refiner.st, output_prefix, pdb=True, cif=True)
     if refine_cfg.write_trajectory:
         utils.fileio.write_model(refiner.st_traj, output_prefix + "_traj", cif=True)
+    write_html_report(stats, output_prefix + "_report.html", mode="geom",
+                      st=refiner.st, cfg=refine_cfg, topo=topo, link_info=link_info,
+                      extra_meta={"prefix": output_prefix, "model_in": model_in})
 # refine_geom()
 
 def set_prefix(args):

@@ -64,6 +64,7 @@ Output files:
    * ``prefix_maps.mtz``: can be opened with Coot (or via ``coot --script prefix_coot.py``). Sharpened and weighted Fo map and Fo-Fc map
    * ``prefix_normalized_fo.mrc``: sharpened and weighted Fo map normalised within a mask
    * ``prefix_normalized_fofc.mrc``: Fo-Fc map normalised within a mask. Look at raw values
+   * ``prefix_report.html``: interactive HTML summary report with plots and expandable diagnostics
 
 Fo-Fc map calculation
 ~~~~~~~~~~~~~~~~~~~~~
@@ -122,5 +123,6 @@ Output files:
    * ``prefix.pdb``: refined model (legacy PDB format)
    * ``prefix.mmcif``: refined model (mmCIF format)
    * ``prefix.mtz``: 2Fo-Fc and Fo-Fc maps which can be auto-opened with coot.
+   * ``prefix_report.html``: interactive HTML summary report with plots and expandable diagnostics
 
 More details about crystallographic refinement with Servalcat can be found `on a separate page <xtal.html>`_.

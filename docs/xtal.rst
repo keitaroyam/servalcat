@@ -20,6 +20,7 @@ Output files (default ``prefix`` is ``<model>_refined``):
 Output logs:
    * ``prefix.log``
    * ``prefix_stats.json``: refinement statistics per cycle in JSON format
+   * ``prefix_report.html``: interactive HTML summary report with plots and expandable diagnostics
 
 Frequently used options
 -----------------------
@@ -71,7 +72,7 @@ Logs and statistics
 -------------------
 
 Refinement progress is monitored by several statistics that quantify the agreement of the refined model with the experimental diffraction data as well as its quality in respect to expected geometry.
-The statistics are written in the log file ``output_prefix.log`` and are also available in the JSON format ``output_prefix_stats.json``, which is updated every cycle.
+The statistics are written in the log file ``output_prefix.log``, as an interactive HTML report ``output_prefix_report.html``, and in the JSON format ``output_prefix_stats.json`` (updated every cycle).
 
 
 Model agreement with data

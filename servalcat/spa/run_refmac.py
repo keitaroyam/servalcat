@@ -587,9 +587,9 @@ def process_input(st, maps, resolution, monlib, mask_in, args,
                 maps[i][0] = new_grid
 
     st.setup_cell_images()
-    utils.restraints.find_and_fix_links(st, monlib, add_found=find_links,
-                                        # link via ncsc is not supported as of Refmac5.8.0411
-                                        find_symmetry_related=not use_refmac)
+    ret["link_info"] = utils.restraints.find_and_fix_links(st, monlib, add_found=find_links,
+                                                           # link via ncsc is not supported as of Refmac5.8.0411
+                                                           find_symmetry_related=not use_refmac)
     # workaround for Refmac
     # TODO need to check external restraints
     if use_refmac:

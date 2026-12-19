@@ -14,7 +14,8 @@ from servalcat import utils
 from servalcat.spa.run_refmac import check_args, process_input, calc_fsc, calc_fofc
 from servalcat.spa import fofc
 from servalcat.refine import spa
-from servalcat.refine.refine import Geom, Refine, RefineParams, update_meta, print_h_options, load_config
+from servalcat.refine.refine import Geom, Refine, RefineParams, update_meta, print_h_options, load_config, get_geom_stat
+from servalcat.refine.html_report import write_html_report
 from servalcat.refmac import refmac_keywords
 b_to_u = utils.model.b_to_u
 
@@ -190,8 +191,8 @@ def main(args):
         st.spacegroup_hm = hkldata.sg.xhm()
         st.setup_cell_images()
         info = {}
-        utils.restraints.find_and_fix_links(st, monlib, find_metal_links=args.find_links,
-                                            add_found=args.find_links)
+        info["link_info"] = utils.restraints.find_and_fix_links(st, monlib, find_metal_links=args.find_links,
+                                                                add_found=args.find_links)
     else:
         if args.halfmaps:
             maps = utils.fileio.read_halfmaps(args.halfmaps, pixel_size=args.pixel_size)
@@ -339,9 +340,24 @@ def main(args):
         utils.model.expand_ncs(st_expanded)
         utils.fileio.write_model(st_expanded, args.output_prefix+"_expanded", pdb=True, cif=True, hout=args.hout)
     if args.hklin:
+        write_html_report(stats, args.output_prefix + "_report.html", mode="spa",
+                          st=refiner.st, args=args, ll=ll, cfg=refine_cfg,
+                          topo=None if args.unrestrained else topo,
+                          link_info=None if args.unrestrained else info.get("link_info"),
+                          target_bond_rmsz_range=refiner.target_bond_rmsz_range)
         return
     # Calc Fo-Fc (and updated) maps
     calc_fofc(refiner.st, st_expanded, maps, monlib, ".mmcif", args, diffmap_prefix=args.output_prefix, source=args.source)
+    write_html_report(stats, args.output_prefix + "_report.html", mode="spa",
+                      st=refiner.st, args=args, ll=ll, cfg=refine_cfg,
+                      topo=None if args.unrestrained else topo,
+                      link_info=None if args.unrestrained else info.get("link_info"),
+                      target_bond_rmsz_range=refiner.target_bond_rmsz_range,
+                      extra_meta={
+                          "fsc_post": stats2,
+                          "fsc_json": args.output_prefix + "_fsc.json",
+                          "nyquist": utils.maps.nyquist_resolution(maps[0][0]),
+                      })
     
     # Final summary
     adpstats_txt = ""
@@ -352,11 +368,8 @@ def main(args):
         adpstats_txt += " Chain {0:{1}s}".format(chain, max_chain_len) if chain!="*" else " {0:{1}s}".format("All", max_chain_len+6)
         adpstats_txt += " ({0:{1}d} atoms) min={2:5.1f} median={3:5.1f} max={4:5.1f} A^2\n".format(natoms, max_num_len, qs[0],qs[2],qs[4])
 
-    if "geom" in stats[-1] and "Bond distances, non H" in stats[-1]["geom"]["summary"].index:
-        rmsbond = stats[-1]["geom"]["summary"]["r.m.s.d."]["Bond distances, non H"]
-        rmsangle = stats[-1]["geom"]["summary"]["r.m.s.d."]["Bond angles, non H"]
-    else:
-        rmsbond, rmsangle = numpy.nan, numpy.nan
+    rmsbond = get_geom_stat(stats[-1], "rmsd", "bond", numpy.nan)
+    rmsangle = get_geom_stat(stats[-1], "rmsd", "angle", numpy.nan)
     
     map_peaks_str = """\
 List Fo-Fc map peaks in the ASU:

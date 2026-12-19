@@ -372,31 +372,7 @@ def prepare_topology(st, monlib, h_change, ignore_unknown_links=False, raise_err
     link_related = set()
     nan_hydr = set()
 
-    def extra_defined(res1, res2): # TODO should check alt
-        for link in topo.extras:
-            res12 = (link.res1, link.res2)
-            if link.link_id and (res12 == (res1, res2) or res12 == (res2, res1)):
-                return True
-        return False
-
-    # collect info
-    info = {}
-    for cinfo in topo.chain_infos:
-        toadd = info.setdefault(cinfo.chain_ref.name, {})
-        if cinfo.polymer:
-            gaps = []
-            for rinfo in cinfo.res_infos:
-                if (rinfo.prev and rinfo.prev[0].link_id in ("gap", "") and
-                    not extra_defined(rinfo.prev[0].res1, rinfo.prev[0].res2)):
-                    gaps.append((rinfo.prev[0].res1, rinfo.prev[0].res2))
-            toadd["polymer"] = (str(cinfo.polymer_type).replace("PolymerType.", ""),
-                                cinfo.res_infos[0].res.seqid,
-                                cinfo.res_infos[-1].res.seqid,
-                                len(cinfo.res_infos), gaps)
-        else:
-            l = toadd.setdefault("nonpolymer", [])
-            for ri in cinfo.res_infos:
-                l.append(ri.res.name)
+    info = collect_chain_info(topo)
     logger.writeln("\nChain info:")
     for chain in info:
         logger.writeln(" chain {}".format(chain))
@@ -453,6 +429,36 @@ def prepare_topology(st, monlib, h_change, ignore_unknown_links=False, raise_err
             st.connections.insert(i, con)
     return topo, keywords
 # prepare_topology()
+
+def collect_chain_info(topo):
+    if topo is None:
+        return {}
+    def extra_defined(res1, res2): # TODO should check alt
+        for link in topo.extras:
+            res12 = (link.res1, link.res2)
+            if link.link_id and (res12 == (res1, res2) or res12 == (res2, res1)):
+                return True
+        return False
+
+    info = {}
+    for cinfo in topo.chain_infos:
+        toadd = info.setdefault(cinfo.chain_ref.name, {})
+        if cinfo.polymer:
+            gaps = []
+            for rinfo in cinfo.res_infos:
+                if (rinfo.prev and rinfo.prev[0].link_id in ("gap", "") and
+                    not extra_defined(rinfo.prev[0].res1, rinfo.prev[0].res2)):
+                    gaps.append((rinfo.prev[0].res1, rinfo.prev[0].res2))
+            toadd["polymer"] = (str(cinfo.polymer_type).replace("PolymerType.", ""),
+                                cinfo.res_infos[0].res.seqid,
+                                cinfo.res_infos[-1].res.seqid,
+                                len(cinfo.res_infos), gaps)
+        else:
+            l = toadd.setdefault("nonpolymer", [])
+            for ri in cinfo.res_infos:
+                l.append(ri.res.name)
+    return info
+# collect_chain_info()
 
 def dump_topology(topo, st):
     lookup = {x.atom: x for x in st[0].all()}
@@ -555,6 +561,7 @@ def remove_duplicated_links(connections):
         del connections[i]
     if todel:
         logger.writeln(" {} duplicated links were removed.".format(len(todel)))
+    return len(todel)
 # remove_duplicated_links()
 
 def find_and_fix_links(st, monlib, bond_margin=1.3, find_metal_links=True, add_found=True, find_symmetry_related=True,
@@ -569,13 +576,23 @@ def find_and_fix_links(st, monlib, bond_margin=1.3, find_metal_links=True, add_f
     from servalcat.utils import model
 
     logger.writeln("Checking links defined in the model")
-    remove_duplicated_links(st.connections)
+    n_dup = remove_duplicated_links(st.connections)
+    link_info = {
+        "n_duplicated_removed": int(n_dup),
+        "add_found": bool(add_found),
+        "defined": [],
+        "found": [],
+    }
     for con in st.connections:
         if con.type == gemmi.ConnectionType.Hydrog: continue
         if con.link_id == "gap": continue # TODO check residues?
         cra1, cra2 = st[0].find_cra(con.partner1, ignore_segment=True), st[0].find_cra(con.partner2, ignore_segment=True)
         if None in (cra1.atom, cra2.atom):
             logger.writeln(" WARNING: atom(s) not found for link: id= {} atom1= {} atom2= {}".format(con.link_id, con.partner1, con.partner2))
+            link_info["defined"].append({
+                "status": "warning", "label": "Atom(s) not found", "id": con.link_id or "",
+                "atom1": str(con.partner1), "atom2": str(con.partner2), "image": "", "dist": None, "ideal": None,
+            })
             continue
         if cra1.atom.element.is_metal or cra2.atom.element.is_metal:
             con.type = gemmi.ConnectionType.MetalC
@@ -595,6 +612,10 @@ def find_and_fix_links(st, monlib, bond_margin=1.3, find_metal_links=True, add_f
             inv = False
             if link is None:
                 logger.writeln(" WARNING: link {} not found in the library. Please provide link dictionary.".format(con.link_id))
+                link_info["defined"].append({
+                    "status": "warning", "label": "Not found in library", "id": con.link_id,
+                    "atom1": str(cra1), "atom2": str(cra2), "image": str(image_idx), "dist": round(float(dist), 2), "ideal": None,
+                })
                 con.link_id = "" # let gemmi find proper link in prepare_topology()
                 continue
             else:
@@ -604,6 +625,10 @@ def find_and_fix_links(st, monlib, bond_margin=1.3, find_metal_links=True, add_f
                     inv = True
                 if not match:
                     logger.writeln(" WARNING: link id and atoms mismatch: id= {} {}".format(link.id, atoms_str))
+                    link_info["defined"].append({
+                        "status": "warning", "label": "Link ID / atoms mismatch", "id": link.id,
+                        "atom1": str(cra1), "atom2": str(cra2), "image": str(image_idx), "dist": round(float(dist), 2), "ideal": None,
+                    })
                     continue
         else:
             link, inv, _, _ = monlib.match_link(cra1.residue, cra1.atom.name, cra1.atom.altloc,
@@ -612,6 +637,10 @@ def find_and_fix_links(st, monlib, bond_margin=1.3, find_metal_links=True, add_f
                 con.link_id = link.id
             elif con.type == gemmi.ConnectionType.MetalC:
                 logger.writeln(" Metal link will be added: {} dist= {:.2f}".format(atoms_str, dist))
+                link_info["defined"].append({
+                    "status": "metal", "label": "Metal link", "id": "metal",
+                    "atom1": str(cra1), "atom2": str(cra2), "image": str(image_idx), "dist": round(float(dist), 2), "ideal": None,
+                })
                 if cra2.atom.element.is_metal:
                     inv = True # make metal first
             else:
@@ -619,12 +648,22 @@ def find_and_fix_links(st, monlib, bond_margin=1.3, find_metal_links=True, add_f
                 logger.writeln(" Link unidentified (simple bond will be used): {} dist= {:.2f} ideal= {:.2f}".format(atoms_str,
                                                                                                                      dist,
                                                                                                                      ideal_dist))
+                link_info["defined"].append({
+                    "status": "bond", "label": "Unidentified (simple bond)", "id": "",
+                    "atom1": str(cra1), "atom2": str(cra2), "image": str(image_idx),
+                    "dist": round(float(dist), 2), "ideal": round(float(ideal_dist), 2),
+                })
                 continue
         if link:
             logger.writeln(" Link confirmed: id= {} {} dist= {:.2f} ideal= {:.2f}".format(link.id,
                                                                                           atoms_str,
                                                                                           dist,
                                                                                           link.rt.bonds[0].value))
+            link_info["defined"].append({
+                "status": "confirmed", "label": "Confirmed", "id": link.id,
+                "atom1": str(cra1), "atom2": str(cra2), "image": str(image_idx),
+                "dist": round(float(dist), 2), "ideal": round(float(link.rt.bonds[0].value), 2),
+            })
             if con.link_id == "disulf":
                 con.type = gemmi.ConnectionType.Disulf
         if inv:
@@ -683,8 +722,11 @@ def find_and_fix_links(st, monlib, bond_margin=1.3, find_metal_links=True, add_f
         if not find_symmetry_related and not im.same_asu():
             continue
         atoms_str = "atom1= {} atom2= {} image= {}".format(cra1, cra2, r.image_idx)
+        img_str = str(r.image_idx)
         if im.pbc_shift != (0,0,0):
-            atoms_str += " ({},{},{})".format(*im.pbc_shift)
+            pbc_txt = " ({},{},{})".format(*im.pbc_shift)
+            atoms_str += pbc_txt
+            img_str += pbc_txt
         if link:
             if r.dist > link.rt.bonds[0].value * bond_margin: continue
             will_be_added = add_found and (not add_only_from or link.id in add_only_from)
@@ -693,6 +735,11 @@ def find_and_fix_links(st, monlib, bond_margin=1.3, find_metal_links=True, add_f
                                                                                             atoms_str,
                                                                                             r.dist,
                                                                                             link.rt.bonds[0].value))
+            link_info["found"].append({
+                "added": bool(will_be_added), "kind": "link", "id": link.id,
+                "atom1": str(cra1), "atom2": str(cra2), "image": img_str,
+                "dist": round(float(r.dist), 2), "ideal": round(float(link.rt.bonds[0].value), 2), "ideal_is_max": False,
+            })
         elif find_metal_links:
             # link only metal - O/N/S/B
             if r.partner1.atom.element.is_metal == r.partner2.atom.element.is_metal: continue
@@ -703,6 +750,11 @@ def find_and_fix_links(st, monlib, bond_margin=1.3, find_metal_links=True, add_f
             logger.writeln(" {}Metal link found: {} dist= {:.2f} max_ideal= {:.2f}".format("*" if will_be_added else " ",
                                                                                            atoms_str,
                                                                                            r.dist, max_ideal))
+            link_info["found"].append({
+                "added": bool(will_be_added), "kind": "metal", "id": "metal",
+                "atom1": str(cra1), "atom2": str(cra2), "image": img_str,
+                "dist": round(float(r.dist), 2), "ideal": round(float(max_ideal), 2), "ideal_is_max": True,
+            })
         else:
             continue
         n_found += 1
@@ -721,6 +773,7 @@ def find_and_fix_links(st, monlib, bond_margin=1.3, find_metal_links=True, add_f
         st.connections.append(con)
     if n_found == 0:
         logger.writeln(" no links found")
+    return link_info
 # find_and_fix_links()
 
 def add_hydrogens(st, monlib, pos="elec"):

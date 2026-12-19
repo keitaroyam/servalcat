@@ -860,6 +860,7 @@ class Refine:
         self._last_target_parts = (0.0, 0.0)
         self._last_shift_stats = {}
         self._last_cycle_stats = {}
+        self.target_bond_rmsz_range = None
         #self.h_inherit_parent_adp = self.params.is_refined(Type.B) and not self.refine_h and self.st[0].has_hydrogen()
         #if self.h_inherit_parent_adp:
         #    self.geom.set_h_parents()
@@ -1384,6 +1385,7 @@ class Refine:
             show_binstats(llstats["bin_stats"], 0)
         elif callable(weight_adjust_bond_rmsz_range):
             weight_adjust_bond_rmsz_range = weight_adjust_bond_rmsz_range()
+        self.target_bond_rmsz_range = weight_adjust_bond_rmsz_range
         if self.params.is_refined(Type.B):
             utils.model.adp_analysis(self.st)
         if stats_json_out:

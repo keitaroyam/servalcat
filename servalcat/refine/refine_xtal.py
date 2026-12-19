@@ -17,6 +17,7 @@ from servalcat import utils
 from servalcat.xtal.sigmaa import decide_mtz_labels, process_input
 from servalcat.refine.xtal import LL_Xtal
 from servalcat.refine.refine import Geom, Refine, RefineParams, update_meta, print_h_options, load_config
+from servalcat.refine.html_report import write_html_report
 from servalcat.refmac import refmac_keywords
 from servalcat import ext
 b_to_u = utils.model.b_to_u
@@ -222,6 +223,7 @@ def main(args):
     if args.unrestrained:
         monlib = gemmi.MonLib()
         topo = None
+        link_info = None
         if args.hydrogen == "yes":
             h_change = gemmi.HydrogenChange.NoChange
         else:
@@ -241,8 +243,8 @@ def main(args):
         if not args.keep_entities:
             utils.model.setup_entities(st, clear=True, force_subchain_names=True, overwrite_entity_type=True,
                                        fix_sequences=True)
-        utils.restraints.find_and_fix_links(st, monlib, find_metal_links=args.find_links,
-                                            add_found=args.find_links)
+        link_info = utils.restraints.find_and_fix_links(st, monlib, find_metal_links=args.find_links,
+                                                        add_found=args.find_links)
         h_change = {"all":gemmi.HydrogenChange.ReAddKnown,
                     "yes":gemmi.HydrogenChange.NoChange,
                     "no":gemmi.HydrogenChange.Remove}[args.hydrogen]
@@ -419,6 +421,10 @@ def main(args):
         labs += ["robustweight", "intensity_z"]
     mtz_out = args.output_prefix+".mtz"
     hkldata.write_mtz(mtz_out, labs=labs, types={"FOM": "W", "FP":"F", "SIGFP":"Q", "I":"J", "SIGI":"Q", "F_est": "F", "F_exp": "F", "llweight": "R"})
+    write_html_report(stats, args.output_prefix + "_report.html", mode="xtal",
+                      st=refiner.st, args=args, ll=ll, cfg=refine_cfg,
+                      topo=topo, link_info=link_info,
+                      target_bond_rmsz_range=refiner.target_bond_rmsz_range)
 
 # main()
 

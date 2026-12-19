@@ -36,6 +36,29 @@ class TestRefine(unittest.TestCase):
         shutil.rmtree(self.wd)
     # tearDown()
 
+    def _load_report_data(self, html_path):
+        self.assertTrue(os.path.isfile(html_path))
+        with open(html_path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotIn("<script src=", text)
+        self.assertLess(text.index('id="chains-links-top"'), text.index('id="plots-grid"'))
+        prefix = "const REPORT_DATA = "
+        i0 = text.index(prefix) + len(prefix)
+        i1 = text.index(";\n", i0)
+        rep = json.loads(text[i0:i1].replace("<\\/", "</"))
+        self.assertNotIn("__main__.py", rep["meta"]["command"])
+        self.assertNotIn("LL", rep["verdict"]["headline"])
+        for b in rep["verdict"]["bullets"]:
+            self.assertNotIn("LL", b["text"])
+            self.assertNotIn("; overall median B", b["text"])
+        if rep["adpChains"]:
+            self.assertTrue(any(b["text"].startswith("Overall B-values:") for b in rep["verdict"]["bullets"]))
+        for k in rep["kpis"]:
+            self.assertNotIn("LL", k["label"])
+            self.assertNotIn("Δxyz", k["label"])
+            self.assertNotIn("Target band", k["sub"])
+        return rep
+
     def test_refine_geom(self):
         pdbin = os.path.join(root, "5e5z", "5e5z.pdb.gz")
         sys.argv = ["", "refine_geom", "--model", pdbin, "--rand", "0.5"]
@@ -43,6 +66,16 @@ class TestRefine(unittest.TestCase):
         with open("5e5z_refined_stats.json") as f:
             stats = json.load(f)
         self.assertLess(stats[-1]["geom"]["summary"]["r.m.s.d."]["Bond distances, non H"], 0.01)
+        rep = self._load_report_data("5e5z_refined_report.html")
+        self.assertTrue(rep["isGeomOnly"])
+        self.assertEqual(rep["adpChains"], [])
+        self.assertFalse(any("B-value" in b["text"] for b in rep["verdict"]["bullets"]))
+        self.assertFalse(any("Final weight" in k["sub"] for k in rep["kpis"]))
+        self.assertEqual(rep["meta"]["cycles"], stats[-1]["Ncyc"])
+        self.assertGreater(len(rep["chainInfo"]), 0)
+        self.assertIn("defined", rep["linkInfo"])
+        self.assertIn("found", rep["linkInfo"])
+        self.assertGreater(len(rep["outliers0"]), len(rep["outliers"]))
         
     def test_refine_xtal_int(self):
         mtzin = os.path.join(root, "5e5z", "5e5z.mtz.gz")
@@ -54,6 +87,20 @@ class TestRefine(unittest.TestCase):
             stats = json.load(f)
         self.assertGreater(stats[-1]["data"]["summary"]["CCIfreeavg"], 0.70)
         self.assertGreater(stats[-1]["data"]["summary"]["CCIworkavg"], 0.91)
+        rep = self._load_report_data("5e5z_refined_report.html")
+        self.assertEqual(rep["obsLabels"], ["Mn(Io)", "Mn(Ic)", "Mn(|∑DFc|²)", "Σ"])
+        self.assertEqual(len(rep["shells"]), len(stats[-1]["data"]["binned"]))
+        self.assertIsNotNone(rep["shells"][0]["dfc"])
+        self.assertIsNotNone(rep["shells"][0]["sigma"])
+        self.assertTrue(any(v > 0 for v in rep["cycles"]["rms_dB"]))
+        self.assertGreater(len(rep["chainInfo"]), 0)
+        self.assertIsNotNone(rep["linkInfo"])
+        geom_kpis = [k for k in rep["kpis"] if k["label"] == "Bond & Angle RMSD (rmsZ)"]
+        self.assertEqual(len(geom_kpis), 1)
+        self.assertEqual([r["name"] for r in geom_kpis[0]["rows"]], ["Bond", "Angle"])
+        self.assertIn("Å (", geom_kpis[0]["rows"][0]["val"])
+        self.assertIn("° (", geom_kpis[0]["rows"][1]["val"])
+        self.assertIn("Final weight =", geom_kpis[0]["sub"])
 
     def test_refine_xtal_weight_and_adjust(self):
         from servalcat.refine.refine_xtal import calc_opa_weight, default_target_bond_rmsz_range
@@ -111,6 +158,8 @@ class TestRefine(unittest.TestCase):
             stats = json.load(f)
         self.assertLess(stats[-1]["data"]["summary"]["Rfree"], 0.225)
         self.assertLess(stats[-1]["data"]["summary"]["Rwork"], 0.20)
+        rep = self._load_report_data("5e5z_refined_report.html")
+        self.assertEqual(rep["obsLabels"], ["Mn(|Fo|²)", "Mn(|Fc|²)", "Mn(|∑DFc|²)", "Σ"])
 
     def test_refine_small_hkl(self):
         hklin = os.path.join(root, "biotin", "biotin_talos.hkl")
@@ -121,6 +170,8 @@ class TestRefine(unittest.TestCase):
         with open("biotin_talos_refined_stats.json") as f:
             stats = json.load(f)
         self.assertGreater(stats[-1]["data"]["summary"]["CCIavg"], 0.64)
+        rep = self._load_report_data("biotin_talos_refined_report.html")
+        self.assertIsNone(rep["cycles"]["rLabel"][1])
 
     def test_refine_small_cif(self):
         cifin = os.path.join(root, "biotin", "biotin_talos.cif")
@@ -171,6 +222,24 @@ class TestRefine(unittest.TestCase):
         with open("refined_stats.json") as f:
             stats = json.load(f)
         self.assertGreater(stats[-1]["data"]["summary"]["FSCaverage"], 0.66)
+        rep = self._load_report_data("refined_report.html")
+        self.assertTrue(rep["isSpa"])
+        self.assertTrue(rep["hasPostFsc"])
+        self.assertIn("Nyquist", rep["meta"]["resolution"])
+        self.assertNotIn("FSC to", rep["meta"]["resolution"])
+        self.assertEqual(rep["meta"]["spacegroup"], "C1")
+        self.assertEqual(rep["obsLabels"], ["Mn(|Fo|²)", "Mn(|Fc|²)", "Mn(|DFc|²)", "Σ"])
+        self.assertGreater(len(rep["chainInfo"]), 0)
+        self.assertIn("defined", rep["linkInfo"])
+        self.assertIn("found", rep["linkInfo"])
+        self.assertIsInstance(rep["outliers0"], list)
+        self.assertEqual(len(rep["spaRefineShells"]), len(stats[-1]["data"]["binned"]))
+        self.assertAlmostEqual(rep["spaRefineShells"][0]["fsc0"], stats[0]["data"]["binned"][0]["fsc_FC_full"], places=5)
+        self.assertAlmostEqual(rep["spaRefineShells"][-1]["fsc1"], stats[-1]["data"]["binned"][-1]["fsc_FC_full"], places=5)
+        self.assertGreaterEqual(rep["spaRefineShells"][-1]["d_min"], 1.89)
+        self.assertLess(rep["shells"][-1]["d_min"], 1.85)
+        self.assertTrue(all(v is not None for v in rep["cycles"]["rmsBOND"]))
+        self.assertTrue(all(v is not None for v in rep["cycles"]["rmsANGL"]))
 
     def test_refine_group_occ(self):
         mtzin = os.path.join(root, "6mw0", "6mw0-sf.cif.gz")
@@ -1307,6 +1376,34 @@ refine:
             sigmaa.process_input(
                 hklin="coord_only.cif", labin=None, n_bins_ml=1, free=None, xyzin=cif_biotin
             )
+
+    def test_html_report_occ_groups(self):
+        import omegaconf
+        from servalcat.refine.refine import RefineConfig, OccGroupItem, OccGroupConstItem
+        from servalcat.refine.html_report import write_html_report
+        cfg = omegaconf.OmegaConf.structured(RefineConfig())
+        cfg.occ_groups = [
+            OccGroupItem(id=1, selections=["//P"]),
+            OccGroupItem(id=2, selections=["//F"]),
+            OccGroupItem(id=3, selections=["//O"]),
+        ]
+        cfg.occ_group_constraints = [
+            OccGroupConstItem(ids=[1, 2], complete=True),
+            OccGroupConstItem(ids=[1, 3], complete=False),
+        ]
+        stats = [
+            {"Ncyc": 0, "occ_const": {"lambda": [0.0, 0.0], "mu": [10.0, 10.0], "violation": [0.0, 0.0], "occ": [[0.5, 0.5], [0.5, 0.3]]}},
+            {"Ncyc": 1, "occ_const": {"lambda": [0.1, 0.0], "mu": [11.0, 10.0], "violation": [1e-4, 0.0], "occ": [[0.6, 0.4], [0.6, 0.25]]}},
+            {"Ncyc": 2, "occ_const": {"lambda": [0.2, 0.0], "mu": [12.1, 10.0], "violation": [-2e-5, 0.0], "occ": [[0.7, 0.3], [0.7, 0.2]]}},
+        ]
+        sys.argv = ["/path/to/servalcat/__main__.py", "refine_xtal_norefmac", "--model", "m.pdb"]
+        write_html_report(stats, "occ_test_report.html", mode="xtal", cfg=cfg)
+        rep = self._load_report_data("occ_test_report.html")
+        self.assertEqual(rep["meta"]["command"], "servalcat refine_xtal_norefmac --model m.pdb")
+        self.assertEqual(rep["occGroups"]["cycles"], [0, 1, 2])
+        self.assertEqual([t["name"] for t in rep["occGroups"]["traces"]],
+                         ["Group 1 (//P)", "Group 2 (//F)", "Group 3 (//O)"])
+        self.assertEqual(rep["occGroups"]["traces"][0]["values"], [0.5, 0.6, 0.7])
 
 if __name__ == '__main__':
     unittest.main()
