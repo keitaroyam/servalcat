@@ -188,9 +188,9 @@ void add_refine(nb::module_& m) {
       }
       for (const auto& p : delsq)
         if (!p.second.empty())
-          append(p.first == 2 ? "External distances" :
-                 p.first == 1 ? "Bond distances, H" :
-                 "Bond distances, non H", p.second, zsq[p.first], sigmas[p.first]);
+          append(p.first == 2 ? "ext_dist" :
+                 p.first == 1 ? "bond_h" :
+                 "bond", p.second, zsq[p.first], sigmas[p.first]);
 
       // CentroidBond
       delsq.clear(); zsq.clear(); sigmas.clear();
@@ -204,7 +204,7 @@ void add_refine(nb::module_& m) {
         sigmas[0].push_back(val->sigma);
       }
       if (!delsq[0].empty())
-        append("Centroid distances", delsq[0], zsq[0], sigmas[0]);
+        append("cbond", delsq[0], zsq[0], sigmas[0]);
 
       // Angle
       delsq.clear(); zsq.clear(); sigmas.clear();
@@ -219,7 +219,7 @@ void add_refine(nb::module_& m) {
       }
       for (const auto& p : delsq)
         if (!p.second.empty())
-          append(p.first == 1 ? "Bond angles, H" : "Bond angles, non H",
+          append(p.first == 1 ? "angle_h" : "angle",
                  p.second, zsq[p.first], sigmas[p.first]);
 
       // CentroidAngle
@@ -233,7 +233,7 @@ void add_refine(nb::module_& m) {
         sigmas[0].push_back(val->sigma);
       }
       if (!delsq[0].empty())
-        append("Centroid angles", delsq[0], zsq[0], sigmas[0]);
+        append("cangle", delsq[0], zsq[0], sigmas[0]);
 
       // Torsion
       delsq.clear(); zsq.clear(); sigmas.clear();
@@ -247,7 +247,7 @@ void add_refine(nb::module_& m) {
       }
       for (const auto& p : delsq)
         if (!p.second.empty())
-          append("Torsion angles, period " + std::to_string(p.first), p.second, zsq[p.first], sigmas[p.first]);
+          append("torsion_" + std::to_string(p.first), p.second, zsq[p.first], sigmas[p.first]);
 
       // Chiral
       delsq.clear(); zsq.clear(); sigmas.clear();
@@ -259,7 +259,7 @@ void add_refine(nb::module_& m) {
         sigmas[0].push_back(val->sigma);
       }
       if (!delsq[0].empty())
-        append("Chiral centres", delsq[0], zsq[0], sigmas[0]);
+        append("chir", delsq[0], zsq[0], sigmas[0]);
 
       // Plane
       delsq.clear(); zsq.clear(); sigmas.clear();
@@ -273,7 +273,7 @@ void add_refine(nb::module_& m) {
         }
       }
       if (!delsq[0].empty())
-        append("Planar groups", delsq[0], zsq[0], sigmas[0]);
+        append("plane", delsq[0], zsq[0], sigmas[0]);
 
       // Stack
       delsq.clear(); zsq.clear(); sigmas.clear();
@@ -292,9 +292,9 @@ void add_refine(nb::module_& m) {
         }
       }
       if (!delsq[0].empty())
-        append("Stacking angles", delsq[0], zsq[0], sigmas[0]);
+        append("staca", delsq[0], zsq[0], sigmas[0]);
       if (!delsq[1].empty())
-        append("Stacking distances", delsq[1], zsq[1], sigmas[1]);
+        append("stacd", delsq[1], zsq[1], sigmas[1]);
 
       // VDW
       delsq.clear(); zsq.clear(); sigmas.clear();
@@ -308,13 +308,13 @@ void add_refine(nb::module_& m) {
       for (const auto& p : delsq)
         if (!p.second.empty()) {
           const int i = p.first > 6 ? p.first - 6 : p.first;
-          append((i == 0 ? "VDW angle" :
-                  i == 1 ? "VDW nonbonded" :
-                  i == 2 ? "VDW torsion" :
-                  i == 3 ? "VDW hbond" :
-                  i == 4 ? "VDW metal" :
-                  i == 5 ? "VDW dummy" :
-                  "VDW dummy-dummy") + std::string(p.first > 6 ? ", symmetry" : ""),
+          append((i == 0 ? "vdw_angle" :
+                  i == 1 ? "vdw_nbd" :
+                  i == 2 ? "vdw_tor" :
+                  i == 3 ? "vdw_hbond" :
+                  i == 4 ? "vdw_metal" :
+                  i == 5 ? "vdw_dummy" :
+                  "vdw_dumdum") + std::string(p.first > 6 ? "_sym" : ""),
                  p.second, zsq[p.first], sigmas[p.first]);
         }
 
@@ -329,7 +329,7 @@ void add_refine(nb::module_& m) {
         sigmas[0].push_back(sigma);
       }
       if (!delsq[0].empty())
-        append("Interval", delsq[0], zsq[0], sigmas[0]);
+        append("interval", delsq[0], zsq[0], sigmas[0]);
 
       // NCSR
       delsq.clear(); zsq.clear(); sigmas.clear();
@@ -343,7 +343,7 @@ void add_refine(nb::module_& m) {
       }
       for (const auto& p : delsq)
         if (!p.second.empty()) {
-          append("ncsr local: group " + std::to_string(p.first + 1),
+          append("ncsr_" + std::to_string(p.first + 1),
                  p.second, zsq[p.first], sigmas[p.first]);
         }
 
@@ -361,9 +361,9 @@ void add_refine(nb::module_& m) {
       }
       for (const auto& p : delsq)
         if (!p.second.empty())
-          append(p.first == 1 ? "B values (bond)" :
-                 p.first == 2 ? "B values (angle)" :
-                 "B values (others)", p.second, zsq[p.first], sigmas[p.first]);
+          append(p.first == 1 ? "adp_bond" :
+                 p.first == 2 ? "adp_angle" :
+                 "adp_other", p.second, zsq[p.first], sigmas[p.first]);
 
       // Occupancies
       delsq.clear(); zsq.clear(); sigmas.clear();
@@ -379,16 +379,16 @@ void add_refine(nb::module_& m) {
       }
       for (const auto& p : delsq)
         if (!p.second.empty())
-          append(p.first == 1 ? "Occupancies (bond)" :
-                 p.first == 2 ? "Occupancies (angle)" :
-                 "Occupancies (others)", p.second, zsq[p.first], sigmas[p.first]);
+          append(p.first == 1 ? "occ_bond" :
+                 p.first == 2 ? "occ_angle" :
+                 "occ_other", p.second, zsq[p.first], sigmas[p.first]);
 
       nb::dict d;
-      d["Restraint type"] = keys;
-      d["N restraints"] = nrest;
-      d["r.m.s.d."] = rmsd;
-      d["r.m.s.Z"] = rmsz;
-      d["Mn(sigma)"]=msigma;
+      d["type"] = keys;
+      d["n"] = nrest;
+      d["rmsd"] = rmsd;
+      d["rmsz"] = rmsz;
+      d["sigma"] = msigma;
       return d;
     })
     .def("get_bond_outliers", [](const Geometry::Reporting& self, bool use_nucleus, double min_z) {

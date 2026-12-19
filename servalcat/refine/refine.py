@@ -515,7 +515,8 @@ class Geom:
                 logger.writeln(df.to_string(float_format="{:.2f}".format, index=False) + "\n")
 
         df = pandas.DataFrame(self.geom.reporting.get_summary_table(self.use_nucleus))
-        df = df.set_index("Restraint type").rename_axis(index=None)
+        df["type"] = [format_restr_name(x) for x in df["type"]]
+        df = df.rename(columns=GEOM_COLS).set_index("type").rename_axis(index=None)
         ret["summary"] = df
         logger.writeln(df.to_string(float_format="{:.3f}".format) + "\n")
         return ret
@@ -540,6 +541,69 @@ def show_binstats(df, cycle_number):
                                    float_format="{:.4f}".format)
     logger.writeln(lstr)
 # show_binstats()
+
+GEOM_COLS = {
+    "n": "N restraints",
+    "rmsd": "r.m.s.d.",
+    "rmsz": "r.m.s.Z",
+    "sigma": "Mn(sigma)",
+}
+
+RESTR_NAMES = {
+    "bond": "Bond distances, non H",
+    "bond_h": "Bond distances, H",
+    "ext_dist": "External distances",
+    "cbond": "Centroid distances",
+    "angle": "Bond angles, non H",
+    "angle_h": "Bond angles, H",
+    "cangle": "Centroid angles",
+    "chir": "Chiral centres",
+    "plane": "Planar groups",
+    "staca": "Stacking angles",
+    "stacd": "Stacking distances",
+    "vdw_angle": "VDW angle",
+    "vdw_nbd": "VDW nonbonded",
+    "vdw_tor": "VDW torsion",
+    "vdw_hbond": "VDW hbond",
+    "vdw_metal": "VDW metal",
+    "vdw_dummy": "VDW dummy",
+    "vdw_dumdum": "VDW dummy-dummy",
+    "vdw_angle_sym": "VDW angle, symmetry",
+    "vdw_nbd_sym": "VDW nonbonded, symmetry",
+    "vdw_tor_sym": "VDW torsion, symmetry",
+    "vdw_hbond_sym": "VDW hbond, symmetry",
+    "vdw_metal_sym": "VDW metal, symmetry",
+    "vdw_dummy_sym": "VDW dummy, symmetry",
+    "vdw_dumdum_sym": "VDW dummy-dummy, symmetry",
+    "interval": "Interval",
+    "adp_bond": "B values (bond)",
+    "adp_angle": "B values (angle)",
+    "adp_other": "B values (others)",
+    "occ_bond": "Occupancies (bond)",
+    "occ_angle": "Occupancies (angle)",
+    "occ_other": "Occupancies (others)",
+}
+
+def format_restr_name(key):
+    if key in RESTR_NAMES:
+        return RESTR_NAMES[key]
+    if key.startswith("torsion_"):
+        return "Torsion angles, period " + key[8:]
+    if key.startswith("ncsr_"):
+        return "ncsr local: group " + key[5:]
+    return key
+# format_restr_name()
+
+def get_geom_stat(step_stats, col, restr, default=None):
+    gsum = step_stats.get("geom", {}).get("summary")
+    if gsum is None:
+        return default
+    col_key = GEOM_COLS.get(col, col)
+    row_key = format_restr_name(restr)
+    if col_key not in gsum:
+        return default
+    return gsum[col_key].get(row_key, default)
+# get_geom_stat()
 
 def convert_stats_to_dicts(stats):
     tmp = []
@@ -1374,20 +1438,22 @@ class Refine:
                 show_binstats(llstats["bin_stats"], i+1)
             if self.params.is_refined(Type.B):
                 utils.model.adp_analysis(self.st)
+            rmsz = get_geom_stat(stats[-1], "rmsz", "bond")
+            rmsz0 = get_geom_stat(stats[-2], "rmsz", "bond") if len(stats) > 2 else None
             if (weight_adjust and self.params.is_refined(Type.X) and not self.unrestrained and self.ll is not None and
-                len(stats) > 2 and "Bond distances, non H" in stats[-1]["geom"]["summary"].index):
-                gsum = stats[-1]["geom"]["summary"]["r.m.s.Z"]
-                gsum0 = stats[-2]["geom"]["summary"]["r.m.s.Z"]
-                rmsz = float(gsum["Bond distances, non H"])
-                rmsz0 = float(gsum0["Bond distances, non H"])
+                len(stats) > 2 and rmsz is not None and rmsz0 is not None):
+                rmsz = float(rmsz)
+                rmsz0 = float(rmsz0)
                 w_prev = weight
                 z_low, z_high = float(weight_adjust_bond_rmsz_range[0]), float(weight_adjust_bond_rmsz_range[1])
                 rmsz_ang = None
                 rmsz_ang0 = None
+                ang1 = get_geom_stat(stats[-1], "rmsz", "angle")
+                ang0 = get_geom_stat(stats[-2], "rmsz", "angle")
                 if (weight_adjust_max_angle_rmsz is not None and weight_adjust_max_angle_rmsz > 0 and
-                    "Bond angles, non H" in gsum.index and "Bond angles, non H" in gsum0.index):
-                    rmsz_ang = float(gsum["Bond angles, non H"])
-                    rmsz_ang0 = float(gsum0["Bond angles, non H"])
+                    ang1 is not None and ang0 is not None):
+                    rmsz_ang = float(ang1)
+                    rmsz_ang0 = float(ang0)
 
                 # Estimate geometry floor / data ceiling from the two-point response to the preceding weight change
                 w_prev_cyc = stats[-2].get("weight")
@@ -1505,12 +1571,13 @@ class Refine:
                 x.update(d["data"]["summary"])
                 data_keys.update(dict.fromkeys(d["data"]["summary"]))
             if "geom" in d:
-                for k, n, l in (("r.m.s.d.", "Bond distances, non H", "rmsBOND"),
-                                ("r.m.s.Z", "Bond distances, non H", "zBOND"),
-                                ("r.m.s.d.", "Bond angles, non H", "rmsANGL"),
-                                ("r.m.s.Z", "Bond angles, non H", "zANGL")):
-                    if k in d["geom"]["summary"] and n in d["geom"]["summary"][k]:
-                        x[l] = d["geom"]["summary"][k].get(n)
+                for col, restr, l in (("rmsd", "bond", "rmsBOND"),
+                                      ("rmsz", "bond", "zBOND"),
+                                      ("rmsd", "angle", "rmsANGL"),
+                                      ("rmsz", "angle", "zANGL")):
+                    val = get_geom_stat(d, col, restr)
+                    if val is not None:
+                        x[l] = val
                         geom_keys[l] = None
             if self.ll is not None and "weight" in d:
                 x["weight"] = d["weight"]
@@ -1582,29 +1649,30 @@ def update_meta(st, stats, ll=None):
     if "geom" in stats:
         restr_stats = []
         raw_remarks.append("REMARK   3  RMS DEVIATIONS FROM IDEAL VALUES        COUNT    RMS    WEIGHT")
-        for k, n, l, pl in (("r.m.s.d.", "Bond distances, non H", "s_bond_nonh_d",             "BOND LENGTHS REFINED ATOMS        (A)"),
-                            ("r.m.s.d.", "Bond angles, non H", "s_angle_nonh_deg",             "BOND ANGLES REFINED ATOMS   (DEGREES)"),
-                            ("r.m.s.d.", "Torsion angles, period 1", "s_dihedral_angle_1_deg", "TORSION ANGLES, PERIOD 1    (DEGREES)"),
-                            ("r.m.s.d.", "Torsion angles, period 2", "s_dihedral_angle_2_deg", "TORSION ANGLES, PERIOD 2    (DEGREES)"),
-                            ("r.m.s.d.", "Torsion angles, period 3", "s_dihedral_angle_3_deg", "TORSION ANGLES, PERIOD 3    (DEGREES)"),
-                            ("r.m.s.d.", "Torsion angles, period 6", "s_dihedral_angle_6_deg", "TORSION ANGLES, PERIOD 6    (DEGREES)"),
-                            ("r.m.s.d.", "Chiral centres", "s_chiral_restr",                   "CHIRAL-CENTER RESTRAINTS       (A**3)"),
-                            ("r.m.s.d.", "Planar groups", "s_planes",                          "GENERAL PLANES REFINED ATOMS      (A)"),
-                            ("r.m.s.d.", "VDW nonbonded", "s_nbd",                             ""),
-                            ("r.m.s.d.", "VDW torsion", "s_nbtor",                             ""),
-                            ("r.m.s.d.", "VDW hbond", "s_hbond_nbd",                           ""),
-                            ("r.m.s.d.", "VDW metal", "s_metal_ion",                           ""),
-                            ("r.m.s.d.", "VDW dummy", "s_dummy_nbd",                           ""),
-                            ("r.m.s.d.", "VDW nonbonded, symmetry", "s_symmetry_nbd",          ""),
-                            ("r.m.s.d.", "VDW torsion, symmetry", "s_symmetry_nbtor",          ""),
-                            ("r.m.s.d.", "VDW hbond, symmetry", "s_symmetry_hbond_nbd",        ""),
-                            ("r.m.s.d.", "VDW metal, symmetry", "s_symmetry_metal_ion",        ""),
-                            ("r.m.s.d.", "VDW dummy, symmetry", "s_symmetry_dummy_nbd",        "")):
-            if k in stats["geom"]["summary"] and n in stats["geom"]["summary"][k]:
+        for restr, l, pl in (("bond",          "s_bond_nonh_d",          "BOND LENGTHS REFINED ATOMS        (A)"),
+                             ("angle",         "s_angle_nonh_deg",       "BOND ANGLES REFINED ATOMS   (DEGREES)"),
+                             ("torsion_1",     "s_dihedral_angle_1_deg", "TORSION ANGLES, PERIOD 1    (DEGREES)"),
+                             ("torsion_2",     "s_dihedral_angle_2_deg", "TORSION ANGLES, PERIOD 2    (DEGREES)"),
+                             ("torsion_3",     "s_dihedral_angle_3_deg", "TORSION ANGLES, PERIOD 3    (DEGREES)"),
+                             ("torsion_6",     "s_dihedral_angle_6_deg", "TORSION ANGLES, PERIOD 6    (DEGREES)"),
+                             ("chir",          "s_chiral_restr",         "CHIRAL-CENTER RESTRAINTS       (A**3)"),
+                             ("plane",         "s_planes",               "GENERAL PLANES REFINED ATOMS      (A)"),
+                             ("vdw_nbd",       "s_nbd",                  ""),
+                             ("vdw_tor",       "s_nbtor",                ""),
+                             ("vdw_hbond",     "s_hbond_nbd",            ""),
+                             ("vdw_metal",     "s_metal_ion",            ""),
+                             ("vdw_dummy",     "s_dummy_nbd",            ""),
+                             ("vdw_nbd_sym",   "s_symmetry_nbd",         ""),
+                             ("vdw_tor_sym",   "s_symmetry_nbtor",       ""),
+                             ("vdw_hbond_sym", "s_symmetry_hbond_nbd",   ""),
+                             ("vdw_metal_sym", "s_symmetry_metal_ion",   ""),
+                             ("vdw_dummy_sym", "s_symmetry_dummy_nbd",   "")):
+            dev = get_geom_stat(stats, "rmsd", restr)
+            if dev is not None:
                 rr = gemmi.RefinementInfo.Restr(l)
-                rr.dev_ideal = round(stats["geom"]["summary"][k].get(n), 4)
-                rr.count = stats["geom"]["summary"]["N restraints"].get(n)
-                rr.weight = round(stats["geom"]["summary"]["Mn(sigma)"].get(n), 4)
+                rr.dev_ideal = round(dev, 4)
+                rr.count = get_geom_stat(stats, "n", restr)
+                rr.weight = round(get_geom_stat(stats, "sigma", restr), 4)
                 restr_stats.append(rr)
                 if pl:
                     raw_remarks.append(f"REMARK   3   {pl}:{rr.count:6d} ;{rr.dev_ideal:6.3f} ;{rr.weight:6.3f}")
