@@ -188,7 +188,8 @@ def determine_initial_Sigma(hkldata, B):
         prev_s0 = S0
         hkldata.binned_df["ml"].loc[i_bin, "S0"] = S0
     logger.writeln("Initial estimates:")
-    logger.writeln(hkldata.binned_df["ml"].to_string())
+    cols = hkldata.binned_df["ml"].columns.intersection(["d_max", "d_min", "S0"], sort=False)
+    logger.writeln(hkldata.binned_df["ml"][cols].to_string())
 # determine_initial_Sigma()
 
 def determine_Sigma_and_aniso(hkldata, xtol=1e-4, ftol_rel=1e-7):

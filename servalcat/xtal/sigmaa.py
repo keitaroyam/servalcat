@@ -1278,7 +1278,8 @@ def initialize_ml_params(hkldata, use_int, D_labs, b_aniso, use, twin_data=None)
         twin_data.ml_sigma[:] = hkldata.binned_df["ml"].loc[:, "S"]
             
     logger.writeln("Initial estimates:")
-    logger.writeln(hkldata.binned_df["ml"].to_string())
+    cols = hkldata.binned_df["ml"].columns.intersection(["d_max", "d_min", "S0", "n_ref"]+D_labs+["S"], sort=False)
+    logger.writeln(hkldata.binned_df["ml"][cols].to_string())
 # initialize_ml_params()
 
 def refine_ml_params(hkldata, use_int, fc_labs, D_labs, b_aniso,
@@ -2152,6 +2153,7 @@ def process_input(hklin, labin, n_bins_ml, free, xyzin=None, d_max=None, d_min=N
             bin_stats = ints_bak.calculate_merging_stats(binner, use_weights="X")
             cc12 = numpy.array([stats.cc_half() for stats in bin_stats])
             if name == "stat": stats["CC1/2"] = cc12
+            hkldata.binned_df[name]["CC1/2"] = cc12
             hkldata.binned_df[name]["CC*"] = numpy.sqrt(2 * cc12 / (1 + cc12))
     
     logger.writeln(stats.to_string())
