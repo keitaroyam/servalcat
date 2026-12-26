@@ -534,58 +534,43 @@ struct LL{
 
     table_bs.clear();
     table_bs.reserve(b_dim);
+    for (int ib = 0; ib < b_dim; ++ib)
+      table_bs.push_back(b_min + b_step * ib);
 
-    // only for D = 0 (same atoms) for now
-    for (int ib = 0; ib < b_dim; ++ib) {
-      const double b = b_min + b_step * ib;
-      table_bs.push_back(b);
-
-      std::vector<double> tpp(s_dim+1), tbb(s_dim+1), taa(s_dim+1), tqq(s_dim+1), tqb(s_dim+1);
-      for (int i = 0; i <= s_dim; ++i) {
-        const double s = s_min + s_step * i;
-        const double s2 = s * s;
-        const double w_c = d2dfw_table.get_value(s); // average of weight
-        const double w_c_ft_c = w_c * std::exp(-b*s2/4.);
-        tpp[i] = 16. * gemmi::pi() * gemmi::pi() * gemmi::pi() * w_c_ft_c / 3.; // (2pi)^2 * 4pi/3
-        tbb[i] = gemmi::pi() / 4 * w_c_ft_c * s2; // 1/16 * 4pi
-        taa[i] = gemmi::pi() / 20 * w_c_ft_c * s2; // 1/16 * 4pi/5 (later *1, *1/3, *4/3)
-        tqq[i] = gemmi::pi() * 4 * w_c_ft_c; // 4pi
-        tqb[i] = -gemmi::pi() * w_c_ft_c; // -pi
-        if (mott_bethe) {
-          tqq[i] /= s2;
-        } else {
-          const double s4 = s2 * s2;
-          tpp[i] *= s4;
-          tbb[i] *= s4;
-          taa[i] *= s4;
-          tqq[i] *= s2;
-          tqb[i] *= s4;
-        }
+    // Simpson's rule weights along s, accumulated via multiplicative exp(-b_step * s^2 / 4) recurrence
+    for (int i = 0; i <= s_dim; ++i) {
+      const double s = s_min + s_step * i;
+      const double s2 = s * s;
+      const double w_simp = ((i == 0 || i == s_dim) ? 1. : ((i % 2 == 1) ? 4. : 2.)) * (s_step / 3.);
+      const double w_c = w_simp * d2dfw_table.get_value(s);
+      if (!std::isfinite(w_c) || w_c == 0.) continue;
+      double c_pp = 16. * gemmi::pi() * gemmi::pi() * gemmi::pi() / 3.; // (2pi)^2 * 4pi/3
+      double c_bb = gemmi::pi() / 4. * s2; // 1/16 * 4pi
+      double c_aa = gemmi::pi() / 20. * s2; // 1/16 * 4pi/5 (later *1, *1/3, *4/3)
+      double c_qq = gemmi::pi() * 4.; // 4pi
+      double c_qb = -gemmi::pi(); // -pi
+      if (mott_bethe) {
+        c_qq /= s2;
+      } else {
+        const double s4 = s2 * s2;
+        c_pp *= s4;
+        c_bb *= s4;
+        c_aa *= s4;
+        c_qq *= s2;
+        c_qb *= s4;
       }
-
-      // Numerical integration by Simpson's rule
-      double sum_tpp1 = 0, sum_tpp2 = 0, sum_tbb1 = 0, sum_tbb2 = 0, sum_taa1 = 0, sum_taa2 = 0, sum_tqq1 = 0, sum_tqq2 = 0;
-      double sum_tqb1 = 0, sum_tqb2 = 0;
-      for (int i = 1; i < s_dim; i+=2) {
-        sum_tpp1 += tpp[i];
-        sum_tbb1 += tbb[i];
-        sum_taa1 += taa[i];
-        sum_tqq1 += tqq[i];
-        sum_tqb1 += tqb[i];
+      double e = w_c * std::exp(-0.25 * b_min * s2);
+      const double r = std::exp(-0.25 * b_step * s2);
+      const double thr = 1e-17 * std::abs(w_c);
+      for (int ib = 0; ib < b_dim; ++ib) {
+        pp1[0][ib] += c_pp * e;
+        bb[0][ib]  += c_bb * e;
+        aa[0][ib]  += c_aa * e;
+        qq[0][ib]  += c_qq * e;
+        qb[0][ib]  += c_qb * e;
+        e *= r;
+        if (std::abs(e) < thr) break;
       }
-      for (int i = 2; i < s_dim; i+=2) {
-        sum_tpp2 += tpp[i];
-        sum_tbb2 += tbb[i];
-        sum_taa2 += taa[i];
-        sum_tqq2 += tqq[i];
-        sum_tqb2 += tqb[i];
-      }
-
-      pp1[0][ib] = (tpp[0] + tpp.back() + 4 * sum_tpp1 + 2 * sum_tpp2) * s_step / 3.;
-      bb[0][ib] = (tbb[0] + tbb.back() + 4 * sum_tbb1 + 2 * sum_tbb2) * s_step / 3.;
-      aa[0][ib] = (taa[0] + taa.back() + 4 * sum_taa1 + 2 * sum_taa2) * s_step / 3.;
-      qq[0][ib] = (tqq[0] + tqq.back() + 4 * sum_tqq1 + 2 * sum_tqq2) * s_step / 3.;
-      qb[0][ib] = (tqb[0] + tqb.back() + 4 * sum_tqb1 + 2 * sum_tqb2) * s_step / 3.;
     }
   }
 
@@ -620,45 +605,44 @@ struct LL{
     qb.assign(1, std::vector<double>(b_dim, 0.));
     table_bs.clear();
     table_bs.reserve(b_dim);
+    for (int ib = 0; ib < b_dim; ++ib)
+      table_bs.push_back(b_min + b_step * ib);
 
     // assumes data cover asu
     const double fac = sg->operations().order() * 2;
-    // only for D = 0 (same atoms) for now
-    for (int ib = 0; ib < b_dim; ++ib) {
-      const double b = b_min + b_step * ib;
-      table_bs.push_back(b);
-      for (size_t i = 0; i < svals.size(); ++i) {
-        const double s = svals[i], w_c = yvals[i];
-        if (std::isnan(w_c)) continue;
-        const double s2 = s * s;
-        const double s4 = s2 * s2;
-        const double w_c_ft_c = w_c * std::exp(-b*s2/4.);
-        double tpp = 4. * gemmi::pi() * gemmi::pi() * w_c_ft_c / 3.; // (2pi)^2 /3
-        double tbb = 1. / 16 * w_c_ft_c; // 1/16
-        double taa = 1. / 80 * w_c_ft_c; // 1/16 /5 (later *1, *1/3, *4/3)
-        double tqq = w_c_ft_c; // 1
-        double tqb = -w_c_ft_c / 4;
-        if (mott_bethe) {
-          tpp /= s2;
-          tqq /= s4;
-          tqb /= s2;
-        } else {
-          tpp *= s2;
-          tbb *= s4;
-          taa *= s4;
-          tqb *= s2;
-        }
-        pp1[0][ib] += tpp;
-        bb[0][ib] += tbb;
-        aa[0][ib] += taa;
-        qq[0][ib] += tqq;
-        qb[0][ib] += tqb;
+    const double k_pp = 4. * gemmi::pi() * gemmi::pi() / 3.; // (2pi)^2 / 3
+    for (size_t i = 0; i < svals.size(); ++i) {
+      const double s = svals[i], w_c = yvals[i];
+      if (!std::isfinite(w_c) || w_c == 0. || !(s > 0.)) continue;
+      const double s2 = s * s;
+      const double s4 = s2 * s2;
+      double c_pp = k_pp;
+      double c_bb = 1. / 16.;
+      double c_aa = 1. / 80.;
+      double c_qq = 1.;
+      double c_qb = -0.25;
+      if (mott_bethe) {
+        c_pp /= s2;
+        c_qq /= s4;
+        c_qb /= s2;
+      } else {
+        c_pp *= s2;
+        c_bb *= s4;
+        c_aa *= s4;
+        c_qb *= s2;
       }
-      pp1[0][ib] *= fac;
-      bb[0][ib] *= fac;
-      aa[0][ib] *= fac;
-      qq[0][ib] *= fac;
-      qb[0][ib] *= fac;
+      double e = (fac * w_c) * std::exp(-0.25 * b_min * s2);
+      const double r = std::exp(-0.25 * b_step * s2);
+      const double thr = 1e-17 * std::abs(fac * w_c);
+      for (int ib = 0; ib < b_dim; ++ib) {
+        pp1[0][ib] += c_pp * e;
+        bb[0][ib]  += c_bb * e;
+        aa[0][ib]  += c_aa * e;
+        qq[0][ib]  += c_qq * e;
+        qb[0][ib]  += c_qb * e;
+        e *= r;
+        if (std::abs(e) < thr) break;
+      }
     }
   }
 
@@ -726,6 +710,11 @@ struct LL{
     const size_t n_a = params->n_fisher_ll();
     const int N = Table::Coef::ncoeffs;
     am.assign(n_a, 0.);
+    const int n_b_tab = static_cast<int>(table_bs.size());
+    if (n_b_tab == 0)
+      return;
+    const double b_tab0 = table_bs.front();
+    const double inv_b_step = (n_b_tab > 1) ? (1. / (table_bs[1] - table_bs[0])) : 0.;
     auto get_pos = [&](size_t idx, RefineParams::Type t) {
       if (params->is_excluded_ll(idx, t))
         return -1;
@@ -768,11 +757,23 @@ struct LL{
               continue;
             const double b = 2 * b_dir + (j < N ? coef.b(j) : 0) + (k < N ? coef.b(k) : 0);
             const double ajak = j == k ? sq(aj) : 2 * aj * ak;
-            fx  += ajak * interp_1d(table_bs, pp1[0], b);
-            fb  += ajak * interp_1d(table_bs, bb[0], b);
-            fa  += ajak * interp_1d(table_bs, aa[0], b);
-            fq  += ajak * interp_1d(table_bs, qq[0], b);
-            fqb += ajak * interp_1d(table_bs, qb[0], b);
+            if (n_b_tab == 1) {
+              fx  += ajak * pp1[0][0];
+              fb  += ajak * bb[0][0];
+              fa  += ajak * aa[0][0];
+              fq  += ajak * qq[0][0];
+              fqb += ajak * qb[0][0];
+            } else {
+              const double fb_idx = std::clamp((b - b_tab0) * inv_b_step, 0., static_cast<double>(n_b_tab - 1));
+              const int ib0 = std::min(static_cast<int>(fb_idx), n_b_tab - 2);
+              const double tb = fb_idx - ib0;
+              const double om_tb = 1. - tb;
+              fx  += ajak * (om_tb * pp1[0][ib0] + tb * pp1[0][ib0 + 1]);
+              fb  += ajak * (om_tb * bb[0][ib0]  + tb * bb[0][ib0 + 1]);
+              fa  += ajak * (om_tb * aa[0][ib0]  + tb * aa[0][ib0 + 1]);
+              fq  += ajak * (om_tb * qq[0][ib0]  + tb * qq[0][ib0 + 1]);
+              fqb += ajak * (om_tb * qb[0][ib0]  + tb * qb[0][ib0 + 1]);
+            }
           }
       };
 
