@@ -336,7 +336,7 @@ class Geom:
         self.unrestrained = unrestrained
         if shake_rms > 0:
             numpy.random.seed(0)
-            utils.model.shake_structure(self.st, shake_rms, copy=False)
+            utils.model.shake_structure(self.st, shake_rms, copy=False, specs=self.specs)
             #utils.fileio.write_model(self.st, "shaken", pdb=True, cif=True)
         self.use_nucleus = use_nucleus
         self.calc_kwds = {"use_nucleus": self.use_nucleus}

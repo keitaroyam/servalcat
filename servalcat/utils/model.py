@@ -27,18 +27,31 @@ from servalcat.utils import logger
 from servalcat.utils import restraints
 from servalcat.utils import maps
 
-def shake_structure(st, sigma, copy=True):
-    print("Randomizing structure with rmsd of {}".format(sigma))
+def shake_structure(st, sigma, copy=True, specs=None):
+    logger.writeln("Randomizing structure with rmsd of {}".format(sigma))
     if copy:
         st2 = st.clone()
+        if specs is not None:
+            st2_atoms = {cra.atom for m in st2 for cra in m.all()}
+            if any(atom not in st2_atoms for atom, *_ in specs):
+                specs = find_special_positions(st2, fix_occ=False, fix_pos=False, fix_adp=False)
+        elif st2.cell.is_crystal() and st2.find_spacegroup() is not None:
+            specs = find_special_positions(st2, fix_occ=False, fix_pos=False, fix_adp=False)
     else:
         st2 = st
-        
+        if specs is None and st2.cell.is_crystal() and st2.find_spacegroup() is not None:
+            specs = find_special_positions(st2, fix_occ=False, fix_pos=False, fix_adp=False)
+
+    spec_mats = {atom: matp for atom, _, matp, _ in specs} if specs else {}
     sigma /= numpy.sqrt(3)
     for model in st2:
         for cra in model.all():
             r = numpy.random.normal(0, sigma, 3)
-            cra.atom.pos += gemmi.Position(*r)
+            matp = spec_mats.get(cra.atom)
+            if matp is not None:
+                r = numpy.dot(matp, r)
+            if numpy.dot(r, r) > 0:
+                cra.atom.pos += gemmi.Position(*r)
 
     return st2
 # shake_structure()
