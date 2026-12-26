@@ -1270,30 +1270,30 @@ void add_refine(nb::module_& m) {
     .def("calc_grad_n92", &LL::calc_grad<gemmi::Neutron92<double>, true>)
     .def("calc_grad_custom", &LL::calc_grad<gemmi::CustomCoef<double>>)
     .def("make_fisher_table_diag_fast_it92", &LL::make_fisher_table_diag_fast<gemmi::IT92<double>>,
-         nb::arg("d2dfw_table"), nb::arg("b_step")=5)
+         nb::arg("d2dfw_table"), nb::arg("b_step")=0.0)
     .def("make_fisher_table_diag_fast_n92", &LL::make_fisher_table_diag_fast<gemmi::Neutron92<double>>,
-         nb::arg("d2dfw_table"), nb::arg("b_step")=5)
+         nb::arg("d2dfw_table"), nb::arg("b_step")=0.0)
     .def("make_fisher_table_diag_fast_custom", &LL::make_fisher_table_diag_fast<gemmi::CustomCoef<double>>,
-         nb::arg("d2dfw_table"), nb::arg("b_step")=5)
+         nb::arg("d2dfw_table"), nb::arg("b_step")=0.0)
     .def("make_fisher_table_diag_direct_it92", &LL::make_fisher_table_diag_direct<gemmi::IT92<double>>,
-         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=5)
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=0.0)
     .def("make_fisher_table_diag_direct_n92", &LL::make_fisher_table_diag_direct<gemmi::Neutron92<double>>,
-         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=5)
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=0.0)
     .def("make_fisher_table_diag_direct_custom", &LL::make_fisher_table_diag_direct<gemmi::CustomCoef<double>>,
-         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=5)
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=0.0)
     .def("fisher_diag_from_table_it92", &LL::fisher_diag_from_table<gemmi::IT92<double>>)
     .def("fisher_diag_from_table_n92", &LL::fisher_diag_from_table<gemmi::Neutron92<double>, true>)
     .def("fisher_diag_from_table_custom", &LL::fisher_diag_from_table<gemmi::CustomCoef<double>>)
     .def("make_fisher_table_nondiag_it92", &LL::make_fisher_table_nondiag<gemmi::IT92<double>>,
-         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=2.0,
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=0.0,
          nb::arg("include_x_b_q")=false, nb::arg("d_max")=0.0, nb::arg("d_tol")=-1.0,
          nb::arg("n_s")=160, nb::arg("taper")=true)
     .def("make_fisher_table_nondiag_n92", &LL::make_fisher_table_nondiag<gemmi::Neutron92<double>, true>,
-         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=2.0,
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=0.0,
          nb::arg("include_x_b_q")=false, nb::arg("d_max")=0.0, nb::arg("d_tol")=-1.0,
          nb::arg("n_s")=160, nb::arg("taper")=true)
     .def("make_fisher_table_nondiag_custom", &LL::make_fisher_table_nondiag<gemmi::CustomCoef<double>>,
-         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=2.0,
+         nb::arg("svals"), nb::arg("yvals"), nb::arg("b_step")=0.0,
          nb::arg("include_x_b_q")=false, nb::arg("d_max")=0.0, nb::arg("d_tol")=-1.0,
          nb::arg("n_s")=160, nb::arg("taper")=true)
     .def("fisher_nondiag_from_table_it92", &LL::fisher_nondiag_from_table<gemmi::IT92<double>>,

@@ -1405,6 +1405,125 @@ refine:
                          ["Group 1 (//P)", "Group 2 (//F)", "Group 3 (//O)"])
         self.assertEqual(rep["occGroups"]["traces"][0]["values"], [0.5, 0.6, 0.7])
 
+    def test_subatomic_fisher_bstep_and_special_pos_shake(self):
+        from servalcat.refine import xtal as refine_xtal_mod
+        from servalcat.refine.refine import RefineParams
+
+        # 1) Sub-atomic (0.35 A) low-B (1.0 A^2) Fisher accuracy vs exact quadratic target curvature
+        st = gemmi.Structure()
+        st.spacegroup_hm = "P 1"
+        st.cell = gemmi.UnitCell(5.0, 5.2, 5.4, 90.0, 90.0, 90.0)
+        mod = gemmi.Model(1)
+        ch = gemmi.Chain("A")
+        res = gemmi.Residue()
+        res.name = "00"
+        res.seqid = gemmi.SeqId("1")
+        at = gemmi.Atom()
+        at.name = "C1"
+        at.element = gemmi.Element("C")
+        at.pos = gemmi.Position(1.1, 1.3, 1.7)
+        at.occ = 1.0
+        at.b_iso = 1.0
+        res.add_atom(at)
+        ch.add_residue(res)
+        mod.add_chain(ch)
+        st.add_model(mod)
+        st.assign_serial_numbers()
+        st.setup_entities()
+
+        hkls = gemmi.make_miller_array(st.cell, st.find_spacegroup(), 0.35)
+        df = pandas.DataFrame(hkls, columns=["H", "K", "L"])
+        hkldata = utils.hkl.HklData(st.cell, st.find_spacegroup(), df)
+        hkldata.calc_centric()
+        hkldata.calc_epsilon()
+        n = len(hkldata.df)
+        hkldata.df["FP"] = 1e-12
+        hkldata.df["SIGFP"] = 1.0
+        hkldata.df["FREE"] = 0
+        hkldata.df["llweight"] = 1.0
+        hkldata.df["robustweight"] = 1.0
+        hkldata.df["FC0"] = numpy.zeros(n, dtype=numpy.complex128)
+        hkldata.df["FC"] = numpy.zeros(n, dtype=numpy.complex128)
+        hkldata.df["D0"] = 1.0
+        hkldata.df["S"] = 1.0
+        hkldata.setup_binning(2, "ml")
+        hkldata.setup_centric_and_selections("ml", "FP", 0)
+        hkldata.binned_df["ml"]["D0"] = 1.0
+        hkldata.binned_df["ml"]["S"] = 1.0
+
+        ll_obj = refine_xtal_mod.LL_Xtal(hkldata, 0, st, gemmi.MonLib(), source="xray",
+                                         use_solvent=0, use_in_target="all", is_int=False,
+                                         fisher="diagonal")
+        params = RefineParams(st, refine_xyz=True, adp_mode=1, refine_occ=True, use_q_b_mixed=False)
+        ll_obj.update_fc()
+        ll_obj.calc_grad(params)
+        diag_ana = ll_obj.ll.fisher_spmat.diagonal()
+        self.assertLess(ll_obj.ll.table_bs[1] - ll_obj.ll.table_bs[0], 0.25)
+
+        # Exact direct reflection sum for Carbon IT92 at B = 1.0 A^2 to 0.35 A (no b-grid interpolation)
+        s_arr = 1.0 / hkldata.d_spacings().to_numpy()
+        s2_arr = s_arr**2
+        w_arr = (2.0 / (2.0 * hkldata.df["SIGFP"].to_numpy()**2 + hkldata.df["S"].to_numpy())).astype(numpy.float64)
+        it92_c = gemmi.Element("C").it92
+        f_c = numpy.array([it92_c.calculate_sf(s2 / 4.0) for s2 in s2_arr]) * numpy.exp(-at.b_iso * s2_arr / 4.0)
+        fac_sg = len(st.find_spacegroup().operations()) * 2.0
+        h_xx_exact = float(fac_sg * numpy.sum(w_arr * (4.0 * numpy.pi**2 / 3.0) * s2_arr * f_c**2))
+        h_bb_exact = float(fac_sg * numpy.sum(w_arr * (1.0 / 16.0) * (s2_arr**2) * f_c**2))
+        h_qq_exact = float(fac_sg * numpy.sum(w_arr * f_c**2))
+        self.assertAlmostEqual(float(diag_ana[0]) / h_xx_exact, 1.0, delta=0.005)
+        self.assertAlmostEqual(float(diag_ana[3]) / h_bb_exact, 1.0, delta=0.01)
+        self.assertAlmostEqual(float(diag_ana[4]) / h_qq_exact, 1.0, delta=0.005)
+
+        # Explicitly confirm old coarse b_step=5.0 would have inflated H_xx and H_bb by >3.5x and >6x on 0.35 A data
+        from servalcat import ext
+        ll_coarse = ext.LL(st, params, False)
+        ll_coarse.make_fisher_table_diag_direct_it92(s_arr, w_arr, b_step=5.0)
+        ll_coarse.fisher_diag_from_table_it92()
+        self.assertGreater(float(ll_coarse.fisher_spmat.diagonal()[0]) / h_xx_exact, 3.5)
+        self.assertGreater(float(ll_coarse.fisher_spmat.diagonal()[3]) / h_bb_exact, 6.0)
+
+        # 2) Special-position preservation during shake_structure (0-D inversion, 1-D axis, 2-D mirror)
+        for sg_hm, fpos, free_axes in [
+            ("P -1", (0.0, 0.5, 0.5), ()),
+            ("P 1 2 1", (0.0, 0.27, 0.5), (1,)),
+            ("P 1 m 1", (0.23, 0.0, 0.37), (0, 2)),
+        ]:
+            st_s = gemmi.Structure()
+            st_s.spacegroup_hm = sg_hm
+            st_s.cell = gemmi.UnitCell(10.0, 11.0, 12.0, 90.0, 102.0, 90.0)
+            st_s.setup_cell_images()
+            m_s = gemmi.Model(1)
+            c_s = gemmi.Chain("A")
+            for k, fp in enumerate((fpos, (0.21, 0.33, 0.44)), start=1):
+                r_s = gemmi.Residue()
+                r_s.name = "00"
+                r_s.seqid = gemmi.SeqId(str(k))
+                a_s = gemmi.Atom()
+                a_s.name = f"X{k}"
+                a_s.element = gemmi.Element("ZN" if k == 1 else "C")
+                a_s.pos = st_s.cell.orthogonalize(gemmi.Fractional(*fp))
+                a_s.occ = 0.5 if k == 1 else 1.0
+                a_s.b_iso = 5.0
+                r_s.add_atom(a_s)
+                c_s.add_residue(r_s)
+            m_s.add_chain(c_s)
+            st_s.add_model(m_s)
+            specs = utils.model.find_special_positions(st_s)
+            self.assertEqual(len(specs), 1, msg=sg_hm)
+            p0_frac = numpy.array(st_s.cell.fractionalize(st_s[0][0][0][0].pos).tolist())
+            g0_pos = numpy.array(st_s[0][0][1][0].pos.tolist())
+            numpy.random.seed(42)
+            utils.model.shake_structure(st_s, 0.5, copy=False, specs=specs)
+            p1_frac = numpy.array(st_s.cell.fractionalize(st_s[0][0][0][0].pos).tolist())
+            g1_pos = numpy.array(st_s[0][0][1][0].pos.tolist())
+            df_spec = p1_frac - p0_frac
+            for ax in range(3):
+                if ax in free_axes:
+                    self.assertGreater(abs(df_spec[ax]), 1e-4, msg=f"{sg_hm} free ax={ax}")
+                else:
+                    self.assertAlmostEqual(df_spec[ax], 0.0, places=12, msg=f"{sg_hm} fixed ax={ax}")
+            self.assertGreater(float(numpy.linalg.norm(g1_pos - g0_pos)), 0.05)
+
 if __name__ == '__main__':
     unittest.main()
 

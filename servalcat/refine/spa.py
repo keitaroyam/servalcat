@@ -176,7 +176,7 @@ class LL_SPA:
         d2dfw_table = ext.TableS3(*self.hkldata.d_min_max())
         d2dfw_table.make_table(s_array, d2ll_dab2)
         if self.source == "custom":
-            self.ll.make_fisher_table_diag_fast_custom(d2dfw_table, 1.)
+            self.ll.make_fisher_table_diag_fast_custom(d2dfw_table, min(1., max(0.02, 1.5 * self.hkldata.d_min_max()[0]**2)))
             self.ll.fisher_diag_from_table_custom()
             if self.fisher != "diagonal":
                 self.ll.make_fisher_table_nondiag_custom(s_array, d2ll_dab2_raw, include_x_b_q=inc_xbq)

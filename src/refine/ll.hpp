@@ -507,17 +507,25 @@ struct LL{
   // preparation for fisher_diag_from_table()
   // Steiner et al. (2003) doi: 10.1107/S0907444903018675
   template <typename Table>
-  void make_fisher_table_diag_fast(const TableS3 &d2dfw_table, const double b_step=5) {
-    double b_min, b_max;
-    std::tie(b_min, b_max) = b_min_max();
-    b_max = 2 * (b_max + b_sf_max<Table>());
-    //printf("b_min= %.2f b_max= %.2f\n", b_min, b_max);
-
+  void make_fisher_table_diag_fast(const TableS3 &d2dfw_table, double b_step=0.0) {
     const double s_min = d2dfw_table.s_min, s_max = d2dfw_table.s_max;
+    if (b_step <= 0.) {
+      const double d_min_eff = (s_max > 0.) ? (1. / s_max) : 2.0;
+      b_step = std::clamp(1.5 * sq(d_min_eff), 0.02, 5.0);
+    }
+    auto [b_min_mod, b_max_mod] = b_min_max();
+    if (!std::isfinite(b_min_mod)) {
+      b_min_mod = 0.;
+      b_max_mod = 0.;
+    }
+    const auto [b_sf_min, b_sf_max_v] = b_sf_min_max<Table>();
+    const double b_min = std::min(b_min_mod, 2.0 * (b_min_mod + b_sf_min));
+    const double b_max = 2.0 * (b_max_mod + b_sf_max_v);
+
     const int s_dim = 120; // actually +1 is allocated
     const double s_step = (s_max - s_min) / s_dim;
-    int b_dim = static_cast<int>((b_max - b_min) / b_step) + 2;
-    if (b_dim % 2 == 0) ++b_dim; // TODO: need to set maximum b_dim?
+    int b_dim = std::max(2, static_cast<int>(std::ceil((b_max - b_min) / b_step)) + 2);
+    if (b_dim % 2 == 0) ++b_dim;
     pp1.assign(1, std::vector<double>(b_dim));
     bb.assign(1, std::vector<double>(b_dim));
     aa.assign(1, std::vector<double>(b_dim));
@@ -583,20 +591,33 @@ struct LL{
 
   template <typename Table>
   void make_fisher_table_diag_direct(const std::vector<double> &svals, const std::vector<double> &yvals,
-                                     const double b_step=5) {
+                                     double b_step=0.0) {
     assert(svals.size() == yvals.size());
-    double b_min, b_max;
-    std::tie(b_min, b_max) = b_min_max();
-    b_max = 2 * (b_max + b_sf_max<Table>());
-    //printf("b_min= %.2f b_max= %.2f\n", b_min, b_max);
+    double s_max = 0.;
+    for (size_t i = 0; i < svals.size(); ++i)
+      if (std::isfinite(yvals[i]) && yvals[i] != 0. && svals[i] > s_max)
+        s_max = svals[i];
+    if (b_step <= 0.) {
+      const double d_min_eff = (s_max > 0.) ? (1. / s_max) : 2.0;
+      b_step = std::clamp(1.5 * sq(d_min_eff), 0.02, 5.0);
+    }
 
-    int b_dim = static_cast<int>((b_max - b_min) / b_step) + 2;
-    if (b_dim % 2 == 0) ++b_dim; // TODO: need to set maximum b_dim?
-    pp1.assign(1, std::vector<double>(b_dim));
-    bb.assign(1, std::vector<double>(b_dim));
-    aa.assign(1, std::vector<double>(b_dim));
-    qq.assign(1, std::vector<double>(b_dim));
-    qb.assign(1, std::vector<double>(b_dim));
+    auto [b_min_mod, b_max_mod] = b_min_max();
+    if (!std::isfinite(b_min_mod)) {
+      b_min_mod = 0.;
+      b_max_mod = 0.;
+    }
+    const auto [b_sf_min, b_sf_max_v] = b_sf_min_max<Table>();
+    const double b_min = std::min(b_min_mod, 2.0 * (b_min_mod + b_sf_min));
+    const double b_max = 2.0 * (b_max_mod + b_sf_max_v);
+
+    int b_dim = std::max(2, static_cast<int>(std::ceil((b_max - b_min) / b_step)) + 2);
+    if (b_dim % 2 == 0) ++b_dim;
+    pp1.assign(1, std::vector<double>(b_dim, 0.));
+    bb.assign(1, std::vector<double>(b_dim, 0.));
+    aa.assign(1, std::vector<double>(b_dim, 0.));
+    qq.assign(1, std::vector<double>(b_dim, 0.));
+    qb.assign(1, std::vector<double>(b_dim, 0.));
     table_bs.clear();
     table_bs.reserve(b_dim);
 
@@ -924,7 +945,7 @@ struct LL{
   template <typename Table, bool is_neutron=false>
   void make_fisher_table_nondiag(const std::vector<double> &svals,
                                  const std::vector<double> &yvals,
-                                 double b_step=2.0,
+                                 double b_step=0.0,
                                  bool include_x_b_q=false,
                                  double d_max=0.0,
                                  double d_tol=-1.0,
@@ -951,8 +972,16 @@ struct LL{
     if (n_valid == 0)
       return;
 
+    const double d_min_eff = 1. / s_max;
+    if (b_step <= 0.)
+      b_step = std::clamp(1.5 * sq(d_min_eff), 0.02, 2.0);
+    const double d_max_cap = (d_max > 0.) ? d_max
+      : (taper ? std::clamp(2.1 * d_min_eff, 5.0, 6.2) : std::clamp(1.8 * d_min_eff, 4.0, 6.0));
+    // to guarantee >= 8 quadrature nodes per Bessel oscillation period 1/Dmax at ultra-high resolution
+    const int n_s_nyq = static_cast<int>(std::ceil(8.0 * d_max_cap * (s_max - s_min))) + 1;
+
     const double fac = (sg ? sg->operations().order() : 1) * 2.0;
-    const int M = (s_max > s_min) ? std::max(16, n_s) : 1;
+    const int M = (s_max > s_min) ? std::max({16, n_s, n_s_nyq}) : 1;
     std::vector<double> s_grid(M), W_s(M, 0.);
     if (M == 1) {
       s_grid[0] = s_min;
@@ -976,9 +1005,6 @@ struct LL{
       }
     }
 
-    const double d_min_eff = 1. / s_max;
-    const double d_max_cap = (d_max > 0.) ? d_max
-      : (taper ? std::clamp(2.1 * d_min_eff, 5.0, 6.2) : std::clamp(1.8 * d_min_eff, 4.0, 6.0));
     const int n_d = std::max(2, static_cast<int>(std::ceil(d_max_cap / 0.02)) + 1);
     const double d_step = d_max_cap / (n_d - 1);
 
