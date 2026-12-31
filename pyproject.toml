@@ -6,7 +6,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "servalcat"
 dynamic = ["version"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = ['packaging', 'numpy>=1.15', 'scipy', 'pandas>=1.1.0', 'omegaconf==2.3.0', "nanobind-backend>=1.0"]
 description="Structure refinement and validation for crystallography and single particle analysis"
 readme = "README.md"

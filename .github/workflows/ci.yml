@@ -15,9 +15,9 @@ jobs:
       with:
         submodules: true
     - name: Build wheels
-      uses: pypa/cibuildwheel@v4.2.1
+      uses: pypa/cibuildwheel@v4.4.0
       env:
-        CIBW_BUILD: 'cp310-*'
+        CIBW_BUILD: 'cp311-*'
         CIBW_SKIP: '*musllinux* *_i686 *-win32'
 
     - run: ls -lh wheelhouse
@@ -44,7 +44,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04, macos-15-intel, macos-15, macos-26, windows-latest]
-        py: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        py: ['3.11', '3.12', '3.13', '3.14', '3.15']
     name: ${{ matrix.os }} py${{ matrix.py }}
     runs-on: ${{ matrix.os }}
     needs: merge
