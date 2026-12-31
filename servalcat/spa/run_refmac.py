@@ -207,18 +207,21 @@ def calc_fsc(st, output_prefix, maps, d_min, mask, mask_radius, soft_edge, b_bef
     logger.writeln(stats.to_string()+"\n")
 
     # remove and rename columns
-    for s in (stats, stats2):
-        s.rename(columns=dict(fsc_FC_full="fsc_model", Rcmplx_FC_full="Rcmplx"), inplace=True)
+    def _clean_fsc_cols(s):
+        s = s.rename(columns=dict(fsc_FC_full="fsc_model", Rcmplx_FC_full="Rcmplx"))
         if cross_validation:
             if cross_validation_method == "shake":
-                s.drop(columns=["fsc_FC_half1", "fsc_FC_half2", "fsc_FC_sr_full", "Rcmplx_FC_sr_full"], inplace=True)
-                s.rename(columns=dict(fsc_FC_sr_half1="fsc_model_half1",
-                                          fsc_FC_sr_half2="fsc_model_half2"), inplace=True)
+                s = s.drop(columns=["fsc_FC_half1", "fsc_FC_half2", "fsc_FC_sr_full", "Rcmplx_FC_sr_full"])
+                s = s.rename(columns=dict(fsc_FC_sr_half1="fsc_model_half1",
+                                          fsc_FC_sr_half2="fsc_model_half2"))
             else:
-                s.rename(columns=dict(fsc_FC_half1="fsc_model_half1",
-                                          fsc_FC_half2="fsc_model_half2"), inplace=True)
+                s = s.rename(columns=dict(fsc_FC_half1="fsc_model_half1",
+                                          fsc_FC_half2="fsc_model_half2"))
         else:
-            s.drop(columns=[x for x in s if x.startswith("fsc_FC") and x.endswith(("half1","half2"))], inplace=True)
+            s = s.drop(columns=[x for x in s if x.startswith("fsc_FC") and x.endswith(("half1","half2"))])
+        return s
+
+    stats, stats2 = _clean_fsc_cols(stats), _clean_fsc_cols(stats2)
 
     # FSCaverages
     ret["summary"]["d_min"] = d_min
@@ -654,7 +657,7 @@ def process_input(st, maps, resolution, monlib, mask_in, args,
             logger.writeln(" Saving masked maps as mtz file..")
             mtzout = output_masked_prefix+"_obs.mtz"
 
-        hkldata.df.rename(columns=dict(F_map1="Fmap1", F_map2="Fmap2", FP="Fout"), inplace=True)
+        hkldata.df = hkldata.df.rename(columns=dict(F_map1="Fmap1", F_map2="Fmap2", FP="Fout"))
         if "shifts" in ret:
             for lab in map_labs: # apply phase shift
                 logger.writeln("  applying phase shift for {} with translation {}".format(lab, -ret["shifts"]))

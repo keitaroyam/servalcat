@@ -893,6 +893,10 @@ def geometry(args):
         logger.writeln("saved: {}".format(ofs.name))
 
     if args.dump_all: # for debug, unfinished
+        with open(args.output_prefix + "_topo.json", "w") as ofs:
+            json.dump(restraints.dump_topology(topo, st), ofs)
+            logger.writeln("saved: {}".format(ofs.name))
+
         dd = {"bonds": [], "vdw": []}
         for t in geom.geom.bonds:
             dd["bonds"].append({"atoms":[str(geom.lookup[x]) for x in t.atoms],
@@ -1029,7 +1033,7 @@ def compare_conf(args):
                         if d > args.min_diff:
                             for_coot.append((c1, s1.num, c2, s2.num, resn, t, d))
     df = pandas.DataFrame(ret, columns=["chain_1", "seq_1", "chain_2", "seq_2", "resn", "label", "conf_1", "conf_2", "diff"])
-    df.sort_values("diff", ascending=False, inplace=True)
+    df = df.sort_values("diff", ascending=False)
     logger.writeln(f"\nList of torsion angle differences (>{args.min_diff})")
     logger.writeln(df[df["diff"] > args.min_diff].to_string(index=False))
 
@@ -1171,7 +1175,7 @@ def show_power(args):
             logger.writeln("WARNING: --resolution is not specified. Using Nyquist resolution: {:.2f}".format(d_min))
         tmp = maps.mask_and_fft_maps(ms, d_min, mask)
         labs.append("F{:02d}".format(len(labs)+1))
-        tmp.df.rename(columns=dict(FP=labs[-1]), inplace=True)
+        tmp.df = tmp.df.rename(columns=dict(FP=labs[-1]))
         if hkldata is None:
             hkldata = tmp
         else:

@@ -509,7 +509,7 @@ class Geom:
             df.insert(0, "atom", [str(self.lookup[x]) for x in self.atoms])
             df = df[df["total"] >= self.outlier_sigmas["per_atom"]]
             if show_outliers and len(df.index) > 0:
-                df.sort_values("total", ascending=False, inplace=True)
+                df = df.sort_values("total", ascending=False)
                 ret["outliers"]["per_atom"] = df
                 logger.writeln(" *** Per-atom violations (Z >= {}) ***\n".format(self.outlier_sigmas["per_atom"]))
                 logger.writeln(df.to_string(float_format="{:.2f}".format, index=False) + "\n")

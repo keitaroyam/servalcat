@@ -114,7 +114,7 @@ def hkldata_from_mtz(mtz, labels, newlabels=None, require_types=None):
                 df[labels[i-1]] = df[labels[i-1]] * (numpy.cos(ph) + 1j * numpy.sin(ph))
                 del df[labels[i]]
         
-        df.rename(columns={x:y for x,y in zip(labels, newlabels) if y != ""}, inplace=True)
+        df = df.rename(columns={x:y for x,y in zip(labels, newlabels) if y != ""})
 
     ds_obs = mtz.column_with_label(labels[0]).dataset # assuming the first is the observation
     return HklData(ds_obs.cell, mtz.spacegroup, df, wavelength=ds_obs.wavelength)
@@ -440,7 +440,7 @@ class HklData:
 
     def sort_by_resolution(self, ascending=False):
         self.d_spacings()
-        self.df.sort_values("d", ascending=ascending, inplace=True)
+        self.df = self.df.sort_values("d", ascending=ascending)
     # sort_by_resolution()
 
     def d_min_max(self, labs=None):
@@ -471,7 +471,7 @@ class HklData:
     # completeness()
 
     def setup_binning(self, n_bins, name, method=gemmi.Binner.Method.Dstar2):
-        self.df.reset_index(drop=True, inplace=True)
+        self.df = self.df.reset_index(drop=True)
         s2 = 1/self.d_spacings().to_numpy()**2
         binner = gemmi.Binner()
         binner.setup_from_1_d2(n_bins, method, s2, self.cell)
@@ -529,7 +529,7 @@ class HklData:
         max_edge = max(self.cell.parameters[:3])
         if sort:
             self.sort_by_resolution()
-        self.df.reset_index(drop=True, inplace=True) # to allow numpy.array indexing
+        self.df = self.df.reset_index(drop=True) # to allow numpy.array indexing
             
         self.df[f"bin_{name}"] = (max_edge/self.d_spacings()+0.5).astype(int)
         # Merge inner/outer shells if too few # TODO smarter way
