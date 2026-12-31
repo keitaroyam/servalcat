@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    tags-ignore:
+    branches:
       - '**'
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build_wheels:
