@@ -4,19 +4,16 @@
 
 **S**tructur**e** **r**efinement and **val**idation for **c**rystallography and single p**a**r**t**icle analysis
 
-Servalcat implements pipelines that use Refmac5:
-  * `servalcat refine_spa`: cryo-EM SPA refinement pipeline
-  * `servalcat refine_cx`: small molecule crystallography
+Servalcat provides standalone atomic model refinement programs:
+  * `servalcat_refine_spa`: cryo-EM SPA refinement
+  * `servalcat_refine_xtal`: crystallographic refinement
+  * `servalcat_refine_geom`: geometry optimization
 
-and a Refmac5 controller
-  * `refmacat`: behaves as Refmac, but uses GEMMI for restraint generation instead of MAKECIF
+Refmac5 integration:
+* `refmacat`: behaves as Refmac, but uses GEMMI for restraint generation instead of MAKECIF
+* `servalcat refine_spa` / `servalcat refine_cx`: Refmac5-based SPA and small-molecule refinement pipelines (legacy; will be retired in a future release in favor of servalcat_refine_*)
 
-Now “No Refmac5” refinement programs have been actively developed:
-  * `servalcat refine_geom`: geometry optimization
-  * `servalcat refine_spa_norefmac`: "No Refmac" version of refine\_spa
-  * `servalcat refine_xtal_norefmac`: crystallographic refinement
-
-Also, it has several utility commands: `servalcat util`.
+and subcommands for map calculation, data processing, and utilities.
 
 ## Installation
 

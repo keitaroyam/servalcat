@@ -6,8 +6,8 @@ This software is released under the
 Mozilla Public License, version 2.0; see LICENSE.
 """
 
-__version__ = '0.4.157'
-__date__ = '2026-12-26'
+__version__ = '0.5.0'
+__date__ = '2026-12-31'
 
 import sys
 import importlib
