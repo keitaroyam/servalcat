@@ -102,7 +102,7 @@ else()
     FetchContent_Declare(
       gemmi
       GIT_REPOSITORY https://github.com/project-gemmi/gemmi.git
-      GIT_TAG        97c808222f468f8188f2ed87266e0d7c5a854ce2
+      GIT_TAG        edac9cd33626fe13e23680e0e368151d72208b21
     )
     FetchContent_GetProperties(gemmi)
     if (NOT gemmi_POPULATED)

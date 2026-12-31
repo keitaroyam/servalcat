@@ -30,7 +30,7 @@ conda install conda-forge::servalcat
 will install the stable version.
 
 Starting from ver. 0.4.146, a pre-release version of GEMMI is bundled with Servalcat by default.
-The current version in use is 0.7.6-dev ([v0.7.5-184-g97c80822](https://github.com/project-gemmi/gemmi/commit/97c80822)).
+The current version in use is 0.7.6-dev ([v0.7.5-261-gedac9cd3](https://github.com/project-gemmi/gemmi/commit/edac9cd)).
 
 To use the Refmac5 related commands, you also need to install [CCP4](https://www.ccp4.ac.uk/). For "No Refmac5" commands, you may just need [the monomer library](https://github.com/MonomerLibrary/monomers) if CCP4 is not installed.
 
